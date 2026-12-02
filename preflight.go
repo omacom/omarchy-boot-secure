@@ -231,7 +231,7 @@ func checkPreflight(c *Config) ([]byte, error) {
 	backendOut, _, backendErr := c.RunCmd("omarchy-boot-backend")
 	backend := strings.TrimSpace(string(backendOut))
 	if backendErr != nil || backend != "systemd-boot" {
-		problems = append(problems, "This machine does not boot systemd-boot. Switch first with omarchy-boot-switch.")
+		problems = append(problems, "This machine does not boot systemd-boot. Switch first via Update > Secure Bootloader (omarchy-update-secure-bootloader).")
 	} else if phase := stateGet(c, "phase"); phase != "active" {
 		problems = append(problems, fmt.Sprintf("The switch to systemd-boot is not finished yet (phase=%s).", phase))
 	}

@@ -129,6 +129,7 @@ type testHarness struct {
 	pacmanOut       string
 	syncErrs        map[string]error
 	enrollErr       error
+	onEnroll        func()
 	enrollLeaveSM1  bool
 	removeFileErr   error
 	sbverifyListErr error
@@ -336,6 +337,9 @@ func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error
 			writeFile(h.t, filepath.Join(h.mockSBCTLKeysDir(), "KEK", "KEK.key"), []byte("kek"), 0o600)
 			return nil, nil, nil
 		case "enroll-keys":
+			if h.onEnroll != nil {
+				h.onEnroll()
+			}
 			if h.enrollErr != nil {
 				return nil, []byte(h.enrollErr.Error()), h.enrollErr
 			}
@@ -1189,21 +1193,51 @@ func TestFailedSetupModeEnrollClearsPendingRebootMarker(t *testing.T) {
 	if rc := run([]string{"--check"}, h.cfg); rc == 0 {
 		t.Fatalf("expected --check failure on limine")
 	}
-	if !strings.Contains(h.stderr.String(), "omarchy-boot-switch") {
-		t.Fatalf("expected omarchy-boot-switch hint, got: %q", h.stderr.String())
+	if !strings.Contains(h.stderr.String(), "omarchy-update-secure-bootloader") {
+		t.Fatalf("expected omarchy-update-secure-bootloader hint, got: %q", h.stderr.String())
 	}
 
+	// Case 1: enrollment fails while SetupMode remains 1 -> marker cleared, disable succeeds.
 	h = newTestHarness(t)
 	h.enrollErr = errors.New("firmware rejected enrollment")
 	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
 		t.Fatalf("expected enable failure when enrollment fails")
 	}
-	// SetupMode stayed 1, so pending-reboot marker must be cleared and disable must succeed.
 	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected pending-reboot marker removed when SetupMode remained 1, err=%v", err)
 	}
 	h.stderr.Reset()
 	if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
 		t.Fatalf("expected disable to succeed after failed Setup Mode enrollment: %s", h.stderr.String())
+	}
+
+	// Case 2: enrollment flips SetupMode to 0 before failing -> marker kept, disable refuses.
+	h = newTestHarness(t)
+	h.enrollErr = errors.New("post-PK verification error")
+	h.onEnroll = func() { writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0) }
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected enable failure")
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); err != nil {
+		t.Fatalf("expected pending-reboot marker kept when SetupMode became 0, err=%v", err)
+	}
+	h.stderr.Reset()
+	if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected disable refusal when SetupMode became 0")
+	}
+
+	// Case 3: enrollment fails and SetupMode cannot be read -> marker kept, disable refuses.
+	h = newTestHarness(t)
+	h.enrollErr = errors.New("efivar read failure")
+	h.onEnroll = func() { _ = os.Remove(filepath.Join(h.cfg.EFIVarsDir, "SetupMode-"+efiGlobalGUID)) }
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected enable failure")
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); err != nil {
+		t.Fatalf("expected pending-reboot marker kept when SetupMode read fails, err=%v", err)
+	}
+	h.stderr.Reset()
+	if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected disable refusal when SetupMode read failed")
 	}
 }
