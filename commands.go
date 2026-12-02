@@ -286,8 +286,14 @@ func validType1Conf(esp, confPath, ns, liveID string) bool {
 	kopts := splitKernelCmdline(strings.Join(optLines, " "))
 	hasLockdown := slices.Contains(kopts, "lockdown=integrity") || slices.Contains(kopts, "lockdown=confidentiality")
 	hasIOMMU := iommuPassthroughOff(kopts)
-	hasKexec := slices.Contains(kopts, "sysctl.kernel.kexec_load_disabled=1")
+	hasKexec := kexecCmdlineDisabled(kopts)
 	return hasLockdown && hasIOMMU && hasKexec
+}
+
+// kexecCmdlineDisabled matches Linux fs/proc/proc_sysctl.c sysctl. or sysctl/ cmdline syntax.
+func kexecCmdlineDisabled(tokens []string) bool {
+	return slices.Contains(tokens, "sysctl.kernel.kexec_load_disabled=1") ||
+		slices.Contains(tokens, "sysctl/kernel/kexec_load_disabled=1")
 }
 
 // splitKernelCmdline tokenizes a Linux kernel command line like lib/cmdline.c
@@ -423,7 +429,12 @@ func cmdStatus(c *Config) error {
 		tpmVer = "none"
 	}
 	_, tpmDevErr := os.Stat(filepath.Join(c.DevDir, "tpmrm0"))
-	check(tpmDevErr == nil && tpmVer == "2", "TPM 2.0", "version="+tpmVer)
+	tpmSHA256 := hasTPMSHA256Bank(c)
+	tpmDetail := "version=" + tpmVer
+	if tpmDevErr == nil && tpmVer == "2" && !tpmSHA256 {
+		tpmDetail += "; SHA-256 PCR bank inactive"
+	}
+	check(tpmDevErr == nil && tpmVer == "2" && tpmSHA256, "TPM 2.0", tpmDetail)
 
 	// 5. IOMMU
 	cmdlineTokens := splitKernelCmdline(readTrimmed(c.ProcCmdline))
@@ -474,7 +485,12 @@ func cmdStatus(c *Config) error {
 	if kexecVal == "" {
 		kexecVal = "0"
 	}
-	check(kexecVal == "1", "kexec disabled", "sysctl="+kexecVal)
+	kexecCmdline := kexecCmdlineDisabled(cmdlineTokens)
+	kexecDetail := "sysctl=" + kexecVal
+	if !kexecCmdline {
+		kexecDetail += "; sysctl.kernel.kexec_load_disabled=1 missing on cmdline"
+	}
+	check(kexecVal == "1" && kexecCmdline, "kexec disabled", kexecDetail)
 
 	// 8. BPF LSM + BTF
 	lsmVal := readTrimmed(filepath.Join(c.SysDir, "kernel", "security", "lsm"))

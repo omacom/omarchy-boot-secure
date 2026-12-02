@@ -102,8 +102,13 @@ func detectESP(procMounts string) string {
 }
 
 func defaultConfig() *Config {
+	omarchyPath := os.Getenv("OMARCHY_PATH")
+	if omarchyPath == "" {
+		omarchyPath = "/usr/share/omarchy"
+	}
 	return &Config{
 		StoreDir:         "/var/lib/omarchy/boot",
+		ESPDir:           os.Getenv("OMARCHY_BOOT_ESP"),
 		ModulesDir:       "/usr/lib/modules",
 		SysDir:           "/sys",
 		DevDir:           "/dev",
@@ -114,8 +119,8 @@ func defaultConfig() *Config {
 		ProcTainted:      "/proc/sys/kernel/tainted",
 		ProcBootID:       "/proc/sys/kernel/random/boot_id",
 		Arch:             defaultArch(),
-		CADER:            defaultCADER,
-		CAPEM:            defaultCAPEM,
+		CADER:            filepath.Join(omarchyPath, "default", "boot", "omarchy-secure-boot-ca.der"),
+		CAPEM:            filepath.Join(omarchyPath, "default", "boot", "omarchy-secure-boot-ca.pem"),
 		ExpectedCASHA256: os.Getenv("OMARCHY_BOOT_CA_SHA256"),
 		SignedLoader:     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
 		SBCTLConf:        "/etc/sbctl/sbctl.conf",

@@ -215,6 +215,9 @@ func newTestHarness(t *testing.T) *testHarness {
 
 	writeFile(t, filepath.Join(c.DevDir, "tpmrm0"), []byte{}, 0o600)
 	writeFile(t, filepath.Join(c.SysDir, "class", "tpm", "tpm0", "tpm_version_major"), []byte("2\n"), 0o644)
+	if err := os.MkdirAll(filepath.Join(c.SysDir, "class", "tpm", "tpm0", "pcr-sha256"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "iommu_groups", "0", "type"), []byte("DMA-FQ\n"), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("DMA\n"), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Dell Inc.\n"), 0o644)
@@ -563,7 +566,7 @@ func TestPreflightChecks(t *testing.T) {
 	}{
 		{"wrong_arch", func(h *testHarness) { h.cfg.Arch = "aarch64" }, "x86_64 only"},
 		{"bios_mode", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "firmware", "efi")) }, "BIOS mode"},
-		{"limine_backend", func(h *testHarness) { h.backend = "limine" }, "does not boot systemd-boot"},
+		{"limine_backend", func(h *testHarness) { h.backend = "limine" }, "omarchy-update-secure-bootloader"},
 		{"phase_staged", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=staged\n"), 0o644)
 		}, "phase=staged"},
@@ -586,6 +589,9 @@ func TestPreflightChecks(t *testing.T) {
 			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("Galileo\n"), 0o644)
 		}, "Steam Deck"},
 		{"no_tpm", func(h *testHarness) { _ = os.Remove(filepath.Join(h.cfg.DevDir, "tpmrm0")) }, "No TPM 2.0"},
+		{"tpm_missing_sha256_bank", func(h *testHarness) {
+			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
+		}, "SHA-256 PCR bank"},
 		{"no_iommu", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")) }, "IOMMU"},
 		{"missing_efibootmgr", func(h *testHarness) { h.missingBin["efibootmgr"] = true }, "\nInstall or reinstall missing packages with: sudo pacman -S efibootmgr\n"},
 		{"kernel_extra_sig", func(h *testHarness) {
@@ -731,8 +737,8 @@ func TestEnableFreshSetupModeAndBackup(t *testing.T) {
 		}
 	}
 
-	// Verify command order: secure-check -> create-keys -> enroll-keys -> secure-enable
-	// (NO secure-stage overwriting live ESP loader before enroll-keys!)
+	// Verify Setup Mode order: secure-check -> secure-enable -> create-keys -> enroll-keys
+	// (signed entries published before PK enrollment, no legacy secure-stage).
 	if slices.Contains(h.cmdLog, "omarchy-boot-sync secure-stage") {
 		t.Fatalf("must not call secure-stage before enrolling CA: %v", h.cmdLog)
 	}
@@ -1221,7 +1227,7 @@ func TestStatusAll14Checks(t *testing.T) {
 	t.Run("lockdown_confidentiality_passes", func(t *testing.T) {
 		h := makePassingStatus(t)
 		writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "security", "lockdown"), []byte("none integrity [confidentiality]\n"), 0o644)
-		writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=confidentiality iommu.passthrough=0\n"), 0o644)
+		writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=confidentiality iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
 		if rc := run([]string{"status"}, h.cfg); rc != 0 {
 			t.Fatalf("expected confidentiality lockdown to pass:\n%s", h.stdout.String())
 		}
@@ -1325,6 +1331,15 @@ func TestStatusAll14Checks(t *testing.T) {
 		{"kexec_enabled", func(h *testHarness) {
 			writeFile(t, h.cfg.ProcKexec, []byte("0\n"), 0o644)
 		}, "kexec disabled"},
+		{"kexec_cmdline_missing", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough=0\n"), 0o644)
+		}, "kexec disabled"},
+		{"kexec_cmdline_after_double_dash", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough=0 -- sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
+		}, "kexec disabled"},
+		{"tpm_missing_sha256_bank", func(h *testHarness) {
+			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
+		}, "TPM 2.0"},
 		{"bpf_missing", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "security", "lsm"), []byte("lockdown,yama\n"), 0o644)
 		}, "BPF LSM + BTF"},
@@ -1464,17 +1479,8 @@ func TestStatusValidatesType1ConfSemantics(t *testing.T) {
 }
 
 func TestFailedSetupModeEnrollClearsPendingRebootMarker(t *testing.T) {
-	h := newTestHarness(t)
-	h.backend = "limine"
-	if rc := run([]string{"--check"}, h.cfg); rc == 0 {
-		t.Fatalf("expected --check failure on limine")
-	}
-	if !strings.Contains(h.stderr.String(), "omarchy-update-secure-bootloader") {
-		t.Fatalf("expected omarchy-update-secure-bootloader hint, got: %q", h.stderr.String())
-	}
-
 	// Case 1: enrollment fails while SetupMode remains 1 -> marker cleared, disable succeeds.
-	h = newTestHarness(t)
+	h := newTestHarness(t)
 	h.enrollErr = errors.New("firmware rejected enrollment")
 	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
 		t.Fatalf("expected enable failure when enrollment fails")
@@ -1589,5 +1595,33 @@ func TestResolveSBCTLPathsLegacyDir(t *testing.T) {
 	wantDB := filepath.Join(h.cfg.SBCTLLegacyDir, "files.db")
 	if keysDir != wantKeys || filesDB != wantDB {
 		t.Fatalf("got (%q, %q), want (%q, %q)", keysDir, filesDB, wantKeys, wantDB)
+	}
+}
+
+func TestDefaultConfigEnvOverrides(t *testing.T) {
+	t.Setenv("OMARCHY_BOOT_ESP", "/custom/esp")
+	t.Setenv("OMARCHY_PATH", "/opt/omarchy")
+	cfg := defaultConfig()
+	if cfg.espDir() != "/custom/esp" {
+		t.Fatalf("espDir() = %q, want /custom/esp", cfg.espDir())
+	}
+	wantDER := "/opt/omarchy/default/boot/omarchy-secure-boot-ca.der"
+	wantPEM := "/opt/omarchy/default/boot/omarchy-secure-boot-ca.pem"
+	if cfg.CADER != wantDER || cfg.CAPEM != wantPEM {
+		t.Fatalf("CA paths = (%q, %q), want (%q, %q)", cfg.CADER, cfg.CAPEM, wantDER, wantPEM)
+	}
+}
+
+func TestKexecCmdlineSlashFormPasses(t *testing.T) {
+	h := newTestHarness(t)
+	writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+	writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl/kernel/kexec_load_disabled=1\n"), 0o644)
+	writeFile(t, filepath.Join(h.cfg.ESPDir, "loader", "entries", "omarchy-01234567-live.conf"),
+		[]byte("title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl/kernel/kexec_load_disabled=1\n"), 0o644)
+	if rc := run([]string{"status"}, h.cfg); rc != 0 {
+		t.Fatalf("expected sysctl/kernel/kexec_load_disabled=1 to pass status:\n%s", h.stdout.String())
 	}
 }

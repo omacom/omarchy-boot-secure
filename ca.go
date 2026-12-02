@@ -10,13 +10,8 @@ import (
 	"os"
 )
 
-const (
-	// PinnedCASHA256 is the SHA-256 fingerprint of the Omarchy Secure Boot Root CA DER certificate.
-	PinnedCASHA256 = "b9b3aef73dd1b80336f2ecd768a96d7697decbc1e22e23c6f9311c069c997307"
-
-	defaultCADER = "/usr/share/omarchy/default/boot/omarchy-secure-boot-ca.der"
-	defaultCAPEM = "/usr/share/omarchy/default/boot/omarchy-secure-boot-ca.pem"
-)
+// PinnedCASHA256 is the SHA-256 fingerprint of the Omarchy Secure Boot Root CA DER certificate.
+const PinnedCASHA256 = "b9b3aef73dd1b80336f2ecd768a96d7697decbc1e22e23c6f9311c069c997307"
 
 func isValidSHA256Hex(s string) bool {
 	if len(s) != 64 {

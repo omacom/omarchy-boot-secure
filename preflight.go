@@ -73,6 +73,13 @@ func storedPreferredVmlinuz(c *Config) string {
 	return vmlinuz
 }
 
+// hasTPMSHA256Bank reports whether tpm0 exposes an active SHA-256 PCR bank
+// (Linux drivers/char/tpm/tpm-sysfs.c creates /sys/class/tpm/tpm0/pcr-sha256).
+func hasTPMSHA256Bank(c *Config) bool {
+	info, err := os.Stat(filepath.Join(c.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
+	return err == nil && info.IsDir()
+}
+
 func hasIOMMUHW(c *Config) bool {
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
 	if entries, err := os.ReadDir(groupsDir); err == nil {
@@ -255,6 +262,8 @@ func checkPreflight(c *Config) ([]byte, error) {
 	tpmVer := readTrimmed(filepath.Join(c.SysDir, "class", "tpm", "tpm0", "tpm_version_major"))
 	if _, err := os.Stat(tpmDev); err != nil || tpmVer != "2" {
 		problems = append(problems, fmt.Sprintf("No TPM 2.0 device found (%s).", tpmDev))
+	} else if !hasTPMSHA256Bank(c) {
+		problems = append(problems, "TPM 2.0 device has no active SHA-256 PCR bank (/sys/class/tpm/tpm0/pcr-sha256 missing).")
 	}
 
 	if !hasIOMMUHW(c) {

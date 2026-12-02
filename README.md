@@ -11,7 +11,7 @@ Install the `omarchy-boot-secure` package in Omarchy instead.
 ## Requirements
 
 - x86_64 UEFI machine running `systemd-boot` (`phase=active`)
-- TPM 2.0 and hardware IOMMU (Intel VT-d or AMD-Vi)
+- TPM 2.0 (with an active SHA-256 PCR bank) and hardware IOMMU (Intel VT-d or AMD-Vi)
 - `sbctl`, `sbverify` (`sbsigntools`), `efibootmgr`, and `omarchy-boot-sync`
 - Omarchy Secure Boot Root CA at `/usr/share/omarchy/default/boot/omarchy-secure-boot-ca.{der,pem}`
 
