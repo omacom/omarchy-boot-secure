@@ -951,6 +951,45 @@ func TestSBCTLFilesJSONCleanup(t *testing.T) {
 	if slices.Contains(h.cmdLog, "sbctl remove-file "+unrelated) {
 		t.Fatalf("must not remove unrelated sbctl entry")
 	}
+	// Entries whose output_file targets another distro must not be matched even when
+	// key/file is Arch's unsigned systemd-boot or an Omarchy source binary.
+	hOut := newTestHarness(t)
+	hOutUnsigned := strings.TrimSuffix(hOut.cfg.SignedLoader, ".signed")
+	otherDistroOut := filepath.Join(hOut.cfg.ESPDir, "EFI", "arch", "systemd-bootx64.efi")
+	rawOut, _ := json.Marshal(map[string]sbctlFileEntry{
+		hOutUnsigned:          {File: hOutUnsigned, OutputFile: otherDistroOut},
+		hOut.cfg.SignedLoader: {File: hOut.cfg.SignedLoader, OutputFile: otherDistroOut},
+	})
+	writeFile(t, hOut.cfg.SBCTLFilesJSON, rawOut, 0o644)
+	if got, err := sbctlTrackedOmarchyPaths(hOut.cfg); err != nil || len(got) != 0 {
+		t.Fatalf("non-Omarchy output_file tracked paths = %v (err=%v), want empty", got, err)
+	}
+
+	// Missing BOOTX64.EFI will be populated by omarchy-boot-sync, so a tracked entry must be matched.
+	hMissing := newTestHarness(t)
+	missingFallback := filepath.Join(hMissing.cfg.ESPDir, "EFI", "BOOT", "BOOTX64.EFI")
+	rawMissing, _ := json.Marshal(map[string]sbctlFileEntry{
+		missingFallback: {File: missingFallback, OutputFile: missingFallback},
+	})
+	writeFile(t, hMissing.cfg.SBCTLFilesJSON, rawMissing, 0o644)
+	gotMissing, err := sbctlTrackedOmarchyPaths(hMissing.cfg)
+	if err != nil || !slices.Equal(gotMissing, []string{missingFallback}) {
+		t.Fatalf("missing BOOTX64.EFI tracked paths = %v (err=%v), want [%s]", gotMissing, err, missingFallback)
+	}
+	// Third-party BOOTX64.EFI (e.g. Windows) must NOT be matched.
+	writeFile(t, missingFallback, []byte("Microsoft Windows Boot Manager"), 0o644)
+	gotThirdParty, err := sbctlTrackedOmarchyPaths(hMissing.cfg)
+	if err != nil || len(gotThirdParty) != 0 {
+		t.Fatalf("third-party BOOTX64.EFI tracked paths = %v (err=%v), want empty", gotThirdParty, err)
+	}
+	// Unreadable tracked BOOTX64.EFI must return an error instead of looking third-party.
+	_ = os.Remove(missingFallback)
+	if err := os.MkdirAll(missingFallback, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sbctlTrackedOmarchyPaths(hMissing.cfg); err == nil {
+		t.Fatalf("expected error when tracked BOOTX64.EFI cannot be read")
+	}
 
 	// Failure in sbctl remove-file must fail enable, never silently succeed.
 	h2 := newTestHarness(t)
@@ -1016,6 +1055,17 @@ grep -q "SIGNED-BY-OMARCHY-CA" "$target"
 			}
 			if _, err := os.Stat(delegateLog); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("guard must skip delegation for Omarchy-signed kernel")
+			}
+
+			dualSignedImg := filepath.Join(h.root, "dual-signed-vmlinuz")
+			writeFile(t, dualSignedImg, []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+			cmdDual := exec.CommandContext(t.Context(), bashPath, guard, dualSignedImg, "", "")
+			cmdDual.Env = append(os.Environ(), "PATH="+stubBin+":"+os.Getenv("PATH"))
+			if out, err := cmdDual.CombinedOutput(); err != nil {
+				t.Fatalf("guard on dual-signed Omarchy kernel failed: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(delegateLog); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("guard must not delegate already-resigned Omarchy kernel to sbctl")
 			}
 
 			otherImg := filepath.Join(h.root, "other-vmlinuz")

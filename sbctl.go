@@ -239,14 +239,17 @@ func resolveSBCTLPaths(c *Config) (keysDir, filesJSON string, err error) {
 	return keysDir, filesJSON, nil
 }
 
-func fallbackLoaderIsOurs(path string) bool {
+func fallbackLoaderIsOurs(path string) (bool, error) {
 	data, err := readSystemFile(path)
 	if err != nil {
-		return false
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, fmt.Errorf("inspect fallback loader %s: %w", path, err)
 	}
 	return bytes.Contains(data, []byte("systemd-boot")) ||
 		bytes.Contains(data, []byte("Limine")) ||
-		bytes.Contains(data, []byte("limine"))
+		bytes.Contains(data, []byte("limine")), nil
 }
 
 func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
@@ -275,45 +278,53 @@ func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
 	storeClean := filepath.Clean(c.StoreDir)
 	modClean := filepath.Clean(c.ModulesDir)
 	signedLoader := filepath.Clean(c.SignedLoader)
-	unsignedLoader := strings.TrimSuffix(signedLoader, ".signed")
 	espLoaderLower := strings.ToLower(filepath.Join(espClean, "EFI", "systemd", "systemd-bootx64.efi"))
 	fallbackLoader := filepath.Join(espClean, "EFI", "BOOT", "BOOTX64.EFI")
 	fallbackLoaderLower := strings.ToLower(fallbackLoader)
-	fallbackOurs := fallbackLoaderIsOurs(fallbackLoader)
+	fallbackChecked := false
+	fallbackOurs := false
 	nsPrefixLower := ""
 	if nsErr == nil && ns != "" {
 		nsPrefixLower = strings.ToLower(filepath.Join(espClean, "omarchy-"+ns) + string(filepath.Separator))
 	}
 	imagesDir := filepath.Join(storeClean, "images")
 
-	matchesOmarchy := func(rawPath string) bool {
+	matchesOmarchy := func(rawPath string) (bool, error) {
 		if rawPath == "" {
-			return false
+			return false, nil
 		}
 		p := filepath.Clean(rawPath)
 		pLower := strings.ToLower(p)
 		if nsPrefixLower != "" && strings.HasPrefix(pLower, nsPrefixLower) {
-			return true
+			return true, nil
 		}
-		if pLower == espLoaderLower || p == signedLoader || p == unsignedLoader {
-			return true
+		if pLower == espLoaderLower || p == signedLoader {
+			return true, nil
 		}
-		if fallbackOurs && pLower == fallbackLoaderLower {
-			return true
+		if pLower == fallbackLoaderLower {
+			if !fallbackChecked {
+				ours, fbErr := fallbackLoaderIsOurs(fallbackLoader)
+				if fbErr != nil {
+					return false, fbErr
+				}
+				fallbackOurs = ours
+				fallbackChecked = true
+			}
+			return fallbackOurs, nil
 		}
 		if filepath.Base(p) == "vmlinuz" {
 			parent := filepath.Dir(p)
 			if filepath.Dir(parent) == imagesDir {
-				return true
+				return true, nil
 			}
 			if filepath.Dir(parent) == modClean {
 				pkgbase := readTrimmed(filepath.Join(parent, "pkgbase"))
 				if strings.HasPrefix(pkgbase, "linux-omarchy") {
-					return true
+					return true, nil
 				}
 			}
 		}
-		return false
+		return false, nil
 	}
 
 	var matched []string
@@ -321,7 +332,18 @@ func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
 		if key == "" {
 			continue
 		}
-		if matchesOmarchy(key) || matchesOmarchy(entry.File) || matchesOmarchy(entry.OutputFile) {
+		out := entry.OutputFile
+		if out == "" {
+			out = entry.File
+		}
+		if out == "" {
+			out = key
+		}
+		ok, matchErr := matchesOmarchy(out)
+		if matchErr != nil {
+			return nil, matchErr
+		}
+		if ok {
 			matched = append(matched, key)
 		}
 	}
@@ -433,7 +455,7 @@ fi
 if [[ -n $UKI_FILE ]]; then
   IMAGE_FILE="$UKI_FILE"
 fi
-if [[ -n $IMAGE_FILE && -s $IMAGE_FILE && -r %s ]] && sbverify --cert %s "$IMAGE_FILE" >/dev/null 2>&1 && ! sbverify --list "$IMAGE_FILE" 2>/dev/null | grep -qx 'signature 2'; then
+if [[ -n $IMAGE_FILE && -s $IMAGE_FILE && -r %s ]] && sbverify --cert %s "$IMAGE_FILE" >/dev/null 2>&1; then
   exit 0
 fi
 if [[ -x %s ]]; then
