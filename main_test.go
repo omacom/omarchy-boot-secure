@@ -1227,6 +1227,33 @@ func TestStatusAll14Checks(t *testing.T) {
 		}
 	})
 
+	t.Run("lockdown_raised_to_confidentiality_passes", func(t *testing.T) {
+		h := makePassingStatus(t)
+		// Linux lockdown is monotonic: booted with lockdown=integrity, raised at runtime to confidentiality.
+		writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "security", "lockdown"), []byte("none integrity [confidentiality]\n"), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected runtime-raised confidentiality lockdown to pass:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("iommu_passthrough_kstrtobool_false_passes", func(t *testing.T) {
+		for _, val := range []string{"off", "no", "false", "n", "N", "0"} {
+			h := makePassingStatus(t)
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough="+val+" sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
+			if rc := run([]string{"status"}, h.cfg); rc != 0 {
+				t.Fatalf("expected iommu.passthrough=%s to pass:\n%s", val, h.stdout.String())
+			}
+		}
+	})
+
+	t.Run("quoted_double_dash_and_invalid_iommu_trailing_pass", func(t *testing.T) {
+		h := makePassingStatus(t)
+		writeFile(t, h.cfg.ProcCmdline, []byte(`root=UUID=1 note="a -- b" lockdown=integrity iommu.passthrough=0 iommu.passthrough=bogus sysctl.kernel.kexec_load_disabled=1`+"\n"), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected quoted -- and ignored invalid iommu.passthrough to pass:\n%s", h.stdout.String())
+		}
+	})
+
 	t.Run("mixed_dma_and_identity_iommu_groups_pass", func(t *testing.T) {
 		h := makePassingStatus(t)
 		writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
@@ -1265,6 +1292,18 @@ func TestStatusAll14Checks(t *testing.T) {
 		{"iommu_missing_passthrough_off", func(h *testHarness) {
 			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity\n"), 0o644)
 		}, "IOMMU"},
+		{"iommu_after_double_dash", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity sysctl.kernel.kexec_load_disabled=1 -- iommu.passthrough=0\n"), 0o644)
+		}, "IOMMU"},
+		{"iommu_passthrough_on_override", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough=0 iommu.passthrough=on sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
+		}, "IOMMU"},
+		{"iommu_passthrough_quoted_override", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte(`root=UUID=1 lockdown=integrity iommu.passthrough=0 iommu.passthrough="1" sysctl.kernel.kexec_load_disabled=1`+"\n"), 0o644)
+		}, "IOMMU"},
+		{"lockdown_after_double_dash", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1 -- lockdown=integrity\n"), 0o644)
+		}, "lockdown"},
 		{"esp_loader_resigned", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.ESPDir, "EFI", "systemd", "systemd-bootx64.efi"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
 		}, "ESP loader"},
@@ -1383,6 +1422,26 @@ func TestStatusValidatesType1ConfSemantics(t *testing.T) {
 		{
 			"missing_secure_boot_options",
 			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 rw\n",
+		},
+		{
+			"options_iommu_overridden_by_pt",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 iommu=pt sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"options_iommu_quoted_override",
+			`title Omarchy` + "\n" + `linux /omarchy-01234567/live/vmlinuz` + "\n" + `initrd /omarchy-01234567/live/initramfs.img` + "\n" + `options root=UUID=1 lockdown=integrity iommu.passthrough=0 iommu.passthrough="1" sysctl.kernel.kexec_load_disabled=1` + "\n",
+		},
+		{
+			"options_after_double_dash",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 -- lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"conflicting_efi_key",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\nefi /EFI/other/boot.efi\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"conflicting_uki_key",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\nuki /EFI/Linux/other.efi\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
 		},
 	}
 
