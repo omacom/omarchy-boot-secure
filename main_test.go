@@ -349,7 +349,7 @@ func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error
 			}
 			dbPath := filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID)
 			var existing [][]byte
-			if raw, err := readEFIVar(dbPath); err == nil {
+			if raw, err := readSystemFile(dbPath); err == nil {
 				if certs, err := parseESLCerts(raw); err == nil {
 					existing = certs
 				}
@@ -492,10 +492,23 @@ func TestParseESLCerts(t *testing.T) {
 		t.Fatalf("got %d certs, want 2 exact matches", len(certs))
 	}
 
+	// UEFI 2.11 32.4.1: EFI_CERT_X509_GUID SignatureHeaderSize shall always be 0.
+	var nonZeroHdr bytes.Buffer
+	_ = binary.Write(&nonZeroHdr, binary.LittleEndian, uint32(0x27))
+	x509SigSize := uint32(16 + len(c1.der))
+	_ = binary.Write(&nonZeroHdr, binary.LittleEndian, efiCertX509GUID)
+	_ = binary.Write(&nonZeroHdr, binary.LittleEndian, uint32(28+4)+x509SigSize)
+	_ = binary.Write(&nonZeroHdr, binary.LittleEndian, uint32(4))
+	_ = binary.Write(&nonZeroHdr, binary.LittleEndian, x509SigSize)
+	nonZeroHdr.Write([]byte{0xde, 0xad, 0xbe, 0xef})
+	nonZeroHdr.Write(make([]byte, 16))
+	nonZeroHdr.Write(c1.der)
+
 	for _, bad := range [][]byte{
 		{1, 2},
 		make([]byte, 20),
 		raw[:len(raw)-5],
+		nonZeroHdr.Bytes(),
 	} {
 		if _, err := parseESLCerts(bad); err == nil {
 			t.Fatalf("expected error on malformed ESL (len=%d)", len(bad))
@@ -689,6 +702,8 @@ func TestRootRequirement(t *testing.T) {
 
 func TestEnableFreshSetupModeAndBackup(t *testing.T) {
 	h := newTestHarness(t)
+	// Decoy variable sharing db- prefix under a non-UEFI GUID must not be backed up.
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-00000000-0000-0000-0000-000000000000"), []byte{6, 0, 0, 0, 1}, 0o644)
 	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
 		t.Fatalf("enable failed (rc=%d): %s", rc, h.stderr.String())
 	}

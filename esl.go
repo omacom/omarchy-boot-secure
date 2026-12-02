@@ -5,15 +5,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 )
 
 const (
-	efiGlobalGUID   = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
-	efiSecDBGUID    = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
-	efiSBEnableGUID = "f0a30bc7-af08-4556-99c4-001009c93a44"
+	efiGlobalGUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+	efiSecDBGUID  = "d719b2cb-3d3a-4596-a3bc-dad00e67656f"
 )
 
 // EFI_CERT_X509_GUID = a5c059a1-94e4-4aa7-87b5-ab155c2bf072 in UEFI wire order.
@@ -25,21 +23,10 @@ var efiCertX509GUID = [16]byte{
 	0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
 }
 
-// readEFIVar reads an efivarfs file sequentially without calling Seek
-// (efivarfs rejects lseek SEEK_DATA/SEEK_HOLE).
-func readEFIVar(path string) ([]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // reads fixed efivarfs path under Config.EFIVarsDir
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	return io.ReadAll(f)
-}
-
 // efivarBool reads a 1-byte UEFI boolean variable (4-byte attributes + 0 or 1).
 func efivarBool(c *Config, name string) (byte, error) {
 	path := filepath.Join(c.EFIVarsDir, name+"-"+efiGlobalGUID)
-	raw, err := readEFIVar(path)
+	raw, err := readSystemFile(path)
 	if err != nil {
 		return 0, err
 	}
@@ -79,6 +66,9 @@ func parseESLCerts(raw []byte) ([][]byte, error) {
 		if 28+headerSize > listSize {
 			return nil, fmt.Errorf("invalid EFI_SIGNATURE_LIST header size %d (list size %d) at offset %d", headerSize, listSize, off)
 		}
+		if headerSize != 0 && bytes.Equal(sigType, efiCertX509GUID[:]) {
+			return nil, fmt.Errorf("invalid EFI_CERT_X509_GUID header size %d at offset %d (want 0)", headerSize, off)
+		}
 
 		dataStart := off + 28 + headerSize
 		dataEnd := off + listSize
@@ -108,7 +98,7 @@ func caInDB(c *Config, caDER []byte) (bool, error) {
 		return false, errors.New("empty CA DER certificate")
 	}
 	dbPath := filepath.Join(c.EFIVarsDir, "db-"+efiSecDBGUID)
-	raw, err := readEFIVar(dbPath)
+	raw, err := readSystemFile(dbPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil

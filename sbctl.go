@@ -33,20 +33,16 @@ func backupEFIVars(c *Config) error {
 		return fmt.Errorf("chmod efivars backup root: %w", err)
 	}
 
-	entries, err := os.ReadDir(c.EFIVarsDir)
-	if err != nil {
+	if _, err := os.Stat(c.EFIVarsDir); err != nil {
 		return fmt.Errorf("read efivars directory %s: %w", c.EFIVarsDir, err)
 	}
 
-	var vars []string
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, "PK-") || strings.HasPrefix(name, "KEK-") ||
-			strings.HasPrefix(name, "db-") || strings.HasPrefix(name, "dbx-") {
-			vars = append(vars, filepath.Join(c.EFIVarsDir, name))
-		}
+	vars := []string{
+		filepath.Join(c.EFIVarsDir, "PK-"+efiGlobalGUID),
+		filepath.Join(c.EFIVarsDir, "KEK-"+efiGlobalGUID),
+		filepath.Join(c.EFIVarsDir, "db-"+efiSecDBGUID),
+		filepath.Join(c.EFIVarsDir, "dbx-"+efiSecDBGUID),
 	}
-	sort.Strings(vars)
 
 	stamp := c.Now().UTC().Format("20060102T150405Z")
 	dir, err := os.MkdirTemp(backupRoot, stamp+".*")
@@ -59,8 +55,11 @@ func backupEFIVars(c *Config) error {
 
 	copied := 0
 	for _, src := range vars {
-		data, err := readEFIVar(src)
+		data, err := readSystemFile(src)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return fmt.Errorf("back up EFI variable %s: %w", src, err)
 		}
 		dst := filepath.Join(dir, filepath.Base(src))

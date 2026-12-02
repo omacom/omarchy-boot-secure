@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"os"
 )
@@ -87,10 +86,6 @@ func verifyCA(c *Config) ([]byte, string, error) {
 	pemHex := hex.EncodeToString(pemSum[:])
 	if pemHex != expected {
 		return nil, "", fmt.Errorf("root CA PEM SHA-256 mismatch: got %s, want %s", pemHex, expected)
-	}
-
-	if !bytes.Equal(derBytes, block.Bytes) {
-		return nil, "", errors.New("root CA DER and PEM bytes do not match")
 	}
 
 	return derBytes, derHex, nil
