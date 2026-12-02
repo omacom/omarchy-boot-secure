@@ -47,6 +47,7 @@ type Config struct {
 	SBCTLKeysDir     string
 	SBCTLConf        string
 	SBCTLFilesJSON   string
+	SBCTLLegacyDir   string
 	InitcpioPostDir  string
 	UsrSBCTLPost     string
 	DKMSDir          string
@@ -118,6 +119,7 @@ func defaultConfig() *Config {
 		ExpectedCASHA256: os.Getenv("OMARCHY_BOOT_CA_SHA256"),
 		SignedLoader:     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
 		SBCTLConf:        "/etc/sbctl/sbctl.conf",
+		SBCTLLegacyDir:   "/usr/share/secureboot",
 		InitcpioPostDir:  "/etc/initcpio/post",
 		UsrSBCTLPost:     defaultUsrSBCTLPost,
 		DKMSDir:          "/var/lib/dkms",

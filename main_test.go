@@ -173,6 +173,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		SBCTLKeysDir:     filepath.Join(root, "sbctl", "keys"),
 		SBCTLConf:        filepath.Join(root, "etc", "sbctl", "sbctl.conf"),
 		SBCTLFilesJSON:   filepath.Join(root, "sbctl", "files.json"),
+		SBCTLLegacyDir:   filepath.Join(root, "usr", "share", "secureboot"),
 		InitcpioPostDir:  filepath.Join(root, "etc", "initcpio", "post"),
 		UsrSBCTLPost:     filepath.Join(root, "usr", "initcpio", "post", "sbctl"),
 		DKMSDir:          filepath.Join(root, "var", "lib", "dkms"),
@@ -333,8 +334,12 @@ func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error
 		}
 		switch args[0] {
 		case "create-keys":
-			writeFile(h.t, filepath.Join(h.mockSBCTLKeysDir(), "PK", "PK.key"), []byte("pk"), 0o600)
-			writeFile(h.t, filepath.Join(h.mockSBCTLKeysDir(), "KEK", "KEK.key"), []byte("kek"), 0o600)
+			for _, pair := range [][2]string{{"PK", "pk"}, {"KEK", "kek"}, {"db", "db"}} {
+				keyPath := filepath.Join(h.mockSBCTLKeysDir(), pair[0], pair[0]+".key")
+				if _, err := os.Stat(keyPath); errors.Is(err, os.ErrNotExist) {
+					writeFile(h.t, keyPath, []byte(pair[1]), 0o600)
+				}
+			}
 			return nil, nil, nil
 		case "enroll-keys":
 			if h.onEnroll != nil {
@@ -377,8 +382,6 @@ func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error
 			}
 			return nil, nil, nil
 		}
-	case "chattr":
-		return nil, nil, nil
 	}
 	return nil, nil, nil
 }
@@ -735,7 +738,7 @@ func TestEnableFreshSetupModeAndBackup(t *testing.T) {
 	}
 	checkIdx := slices.Index(h.cmdLog, "omarchy-boot-sync secure-check")
 	createIdx := slices.Index(h.cmdLog, "sbctl create-keys")
-	enrollIdx := slices.Index(h.cmdLog, "sbctl enroll-keys --microsoft --custom --firmware-builtin")
+	enrollIdx := slices.Index(h.cmdLog, "sbctl enroll-keys --microsoft --custom --ignore-immutable --firmware-builtin")
 	enableIdx := slices.Index(h.cmdLog, "omarchy-boot-sync secure-enable")
 	if checkIdx < 0 || createIdx < 0 || enrollIdx < 0 || enableIdx < 0 {
 		t.Fatalf("missing expected commands in log: %v", h.cmdLog)
@@ -759,7 +762,7 @@ func TestEnableRetriesPartialEnrollmentInSetupMode(t *testing.T) {
 	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
 		t.Fatalf("retry of partial enrollment failed: %s", h.stderr.String())
 	}
-	if !slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --firmware-builtin") {
+	if !slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --ignore-immutable --firmware-builtin") {
 		t.Fatalf("must finish enrollment when SetupMode=1 even if CA already in db: %v", h.cmdLog)
 	}
 
@@ -782,7 +785,7 @@ func TestEnableASUSAndGigabyteOmitFirmwareBuiltin(t *testing.T) {
 			if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
 				t.Fatalf("enable failed: %s", h.stderr.String())
 			}
-			if !slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom") {
+			if !slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --ignore-immutable") {
 				t.Fatalf("expected --firmware-builtin omitted for %s; log=%v", vendor, h.cmdLog)
 			}
 		})
@@ -801,6 +804,11 @@ func TestEnableUserModeAppendPreservesOwnerKeys(t *testing.T) {
 	}
 	if slices.Contains(h.cmdLog, "sbctl create-keys") {
 		t.Fatalf("must not recreate owner keys: %v", h.cmdLog)
+	}
+	for _, cmd := range h.cmdLog {
+		if strings.HasPrefix(cmd, "chattr ") {
+			t.Fatalf("must not invoke chattr (sbctl --ignore-immutable handles it): %v", h.cmdLog)
+		}
 	}
 	wantAppend := "sbctl enroll-keys --custom --append --partial db --ignore-immutable"
 	if !slices.Contains(h.cmdLog, wantAppend) {
@@ -827,6 +835,12 @@ func TestEnableUserModeNonSbctlRefusalLeavesLoaderUntouched(t *testing.T) {
 			t.Fatalf("must not invoke %q after refused enrollment: %v", forbidden, h.cmdLog)
 		}
 	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, "efivars-backup")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused User Mode must not create efivars-backup, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.mockSBCTLKeysDir(), "custom", "db", "omarchy-secure-boot-ca.der")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused User Mode must not stage custom CA, err=%v", err)
+	}
 }
 
 func TestEnableIdempotentWhenCAAlreadyInDBAndUserMode(t *testing.T) {
@@ -842,6 +856,12 @@ func TestEnableIdempotentWhenCAAlreadyInDBAndUserMode(t *testing.T) {
 		if strings.HasPrefix(cmd, "sbctl enroll-keys") || strings.HasPrefix(cmd, "sbctl create-keys") {
 			t.Fatalf("should not enroll when CA already in db in User Mode: %v", h.cmdLog)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, "efivars-backup")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("idempotent enable must not create efivars-backup, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.mockSBCTLKeysDir(), "custom", "db", "omarchy-secure-boot-ca.der")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("idempotent enable must not stage custom CA, err=%v", err)
 	}
 
 	// Interactive enable on an already-enabled machine prints a one-liner without prompting.
@@ -900,7 +920,7 @@ func TestEnableWindowsBitLockerWarning(t *testing.T) {
 			t.Fatalf("stdout missing %q:\n%s", want, out)
 		}
 	}
-	if slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --firmware-builtin") {
+	if slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --ignore-immutable --firmware-builtin") {
 		t.Fatalf("aborted enable must not enroll keys")
 	}
 }
@@ -1436,5 +1456,79 @@ func TestFailedSetupModeEnrollClearsPendingRebootMarker(t *testing.T) {
 	h.stderr.Reset()
 	if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
 		t.Fatalf("expected disable refusal when SetupMode read failed")
+	}
+}
+
+func TestHasDefaultEFIVarsRequiresVolatileGlobalVar(t *testing.T) {
+	t.Run("non_volatile_dbDefault_ignored", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "dbDefault-"+efiGlobalGUID), []byte{0x07, 0, 0, 0, 1}, 0o644)
+		if ok, err := hasDefaultEFIVars(h.cfg); err != nil || ok {
+			t.Fatalf("non-volatile dbDefault (attr=0x07) got (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+
+	t.Run("wrong_guid_dbDefault_ignored", func(t *testing.T) {
+		h := newTestHarness(t)
+		_ = os.Remove(filepath.Join(h.cfg.EFIVarsDir, "dbDefault-"+efiGlobalGUID))
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "dbDefault-00000000-0000-0000-0000-000000000000"), []byte{0x06, 0, 0, 0, 1}, 0o644)
+		if ok, err := hasDefaultEFIVars(h.cfg); err != nil || ok {
+			t.Fatalf("dbDefault under non-EFI_GLOBAL_VARIABLE GUID got (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+
+	t.Run("volatile_KEKDefault_accepted", func(t *testing.T) {
+		h := newTestHarness(t)
+		_ = os.Remove(filepath.Join(h.cfg.EFIVarsDir, "dbDefault-"+efiGlobalGUID))
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "KEKDefault-"+efiGlobalGUID), []byte{0x06, 0, 0, 0, 1}, 0o644)
+		if ok, err := hasDefaultEFIVars(h.cfg); err != nil || !ok {
+			t.Fatalf("volatile KEKDefault under EFI_GLOBAL_VARIABLE got (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	t.Run("unreadable_dbDefault_returns_error", func(t *testing.T) {
+		h := newTestHarness(t)
+		dbDef := filepath.Join(h.cfg.EFIVarsDir, "dbDefault-"+efiGlobalGUID)
+		_ = os.Remove(dbDef)
+		if err := os.MkdirAll(dbDef, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hasDefaultEFIVars(h.cfg); err == nil {
+			t.Fatalf("expected error on unreadable dbDefault")
+		}
+	})
+}
+
+func TestSetupModePartialKeysRunsCreateKeys(t *testing.T) {
+	h := newTestHarness(t)
+	// PK.key exists, but KEK.key and db.key are missing: must run sbctl create-keys without overwriting PK.key.
+	pkPath := filepath.Join(h.mockSBCTLKeysDir(), "PK", "PK.key")
+	writeFile(t, pkPath, []byte("partial-pk"), 0o600)
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("enable failed: %s", h.stderr.String())
+	}
+	if !slices.Contains(h.cmdLog, "sbctl create-keys") {
+		t.Fatalf("expected sbctl create-keys when KEK/db keys are missing: %v", h.cmdLog)
+	}
+	if pk, _ := os.ReadFile(pkPath); string(pk) != "partial-pk" {
+		t.Fatalf("existing PK.key was overwritten: got %q", string(pk))
+	}
+}
+
+func TestResolveSBCTLPathsLegacyDir(t *testing.T) {
+	h := newTestHarness(t)
+	h.cfg.SBCTLKeysDir = ""
+	h.cfg.SBCTLFilesJSON = ""
+	if err := os.MkdirAll(h.cfg.SBCTLLegacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keysDir, filesDB, err := resolveSBCTLPaths(h.cfg)
+	if err != nil {
+		t.Fatalf("resolveSBCTLPaths: %v", err)
+	}
+	wantKeys := filepath.Join(h.cfg.SBCTLLegacyDir, "keys")
+	wantDB := filepath.Join(h.cfg.SBCTLLegacyDir, "files.db")
+	if keysDir != wantKeys || filesDB != wantDB {
+		t.Fatalf("got (%q, %q), want (%q, %q)", keysDir, filesDB, wantKeys, wantDB)
 	}
 }

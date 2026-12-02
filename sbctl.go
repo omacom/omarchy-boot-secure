@@ -99,34 +99,24 @@ func isASUSOrGigabyte(c *Config) bool {
 	return false
 }
 
-func hasDefaultEFIVars(c *Config) bool {
-	entries, err := os.ReadDir(c.EFIVarsDir)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, "dbDefault-") || strings.HasPrefix(name, "KEKDefault-") {
-			return true
+func hasDefaultEFIVars(c *Config) (bool, error) {
+	for _, name := range []string{"dbDefault", "KEKDefault"} {
+		raw, err := readSystemFile(filepath.Join(c.EFIVarsDir, name+"-"+efiGlobalGUID))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return false, fmt.Errorf("read %s: %w", name, err)
+		}
+		// UEFI 2.11 3.3: *Default variables are volatile (BS|RT, not NV bit 0x01).
+		if len(raw) > 4 && raw[0]&0x01 == 0 {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-func enrollCA(c *Config, caDER []byte) error {
-	keysDir, _, err := resolveSBCTLPaths(c)
-	if err != nil {
-		return err
-	}
-	customDBDir := filepath.Join(keysDir, "custom", "db")
-	if err := os.MkdirAll(customDBDir, 0o755); err != nil { //nolint:gosec // matches sbctl custom db directory mode
-		return fmt.Errorf("create sbctl custom db dir: %w", err)
-	}
-	customCAPath := filepath.Join(customDBDir, "omarchy-secure-boot-ca.der")
-	if err := atomicWriteFile(customCAPath, caDER, 0o644); err != nil {
-		return fmt.Errorf("stage Omarchy CA for sbctl: %w", err)
-	}
-
+func enrollCA(c *Config, caDER []byte) (retErr error) {
 	setupMode, err := efivarBool(c, "SetupMode")
 	if err != nil {
 		return fmt.Errorf("read UEFI SetupMode state: %w", err)
@@ -143,14 +133,34 @@ func enrollCA(c *Config, caDER []byte) error {
 		return nil
 	}
 
-	pkKey := filepath.Join(keysDir, "PK", "PK.key")
-	kekKey := filepath.Join(keysDir, "KEK", "KEK.key")
-	_, pkErr := os.Stat(pkKey)
-	_, kekErr := os.Stat(kekKey)
+	keysDir, _, err := resolveSBCTLPaths(c)
+	if err != nil {
+		return err
+	}
 
-	switch {
-	case setupMode == 1:
-		if pkErr != nil {
+	_, pkErr := os.Stat(filepath.Join(keysDir, "PK", "PK.key"))
+	_, kekErr := os.Stat(filepath.Join(keysDir, "KEK", "KEK.key"))
+
+	if setupMode != 1 && (pkErr != nil || kekErr != nil) {
+		return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+	}
+
+	if err := backupEFIVars(c); err != nil {
+		return err
+	}
+
+	customDBDir := filepath.Join(keysDir, "custom", "db")
+	if err := os.MkdirAll(customDBDir, 0o755); err != nil { //nolint:gosec // matches sbctl custom db directory mode
+		return fmt.Errorf("create sbctl custom db dir: %w", err)
+	}
+	customCAPath := filepath.Join(customDBDir, "omarchy-secure-boot-ca.der")
+	if err := atomicWriteFile(customCAPath, caDER, 0o644); err != nil {
+		return fmt.Errorf("stage Omarchy CA for sbctl: %w", err)
+	}
+
+	if setupMode == 1 {
+		_, dbErr := os.Stat(filepath.Join(keysDir, "db", "db.key"))
+		if pkErr != nil || kekErr != nil || dbErr != nil {
 			if _, errOut, err := c.RunCmd("sbctl", "create-keys"); err != nil {
 				return fmt.Errorf("sbctl create-keys failed: %s", formatCmdErr(errOut, err))
 			}
@@ -158,28 +168,35 @@ func enrollCA(c *Config, caDER []byte) error {
 			c.outf("Keeping existing sbctl keys in %s.\n", keysDir)
 		}
 
-		args := []string{"enroll-keys", "--microsoft", "--custom"}
-		if !isASUSOrGigabyte(c) && hasDefaultEFIVars(c) {
-			args = append(args, "--firmware-builtin")
+		args := []string{"enroll-keys", "--microsoft", "--custom", "--ignore-immutable"}
+		if !isASUSOrGigabyte(c) {
+			hasDefaults, defErr := hasDefaultEFIVars(c)
+			if defErr != nil {
+				return defErr
+			}
+			if hasDefaults {
+				args = append(args, "--firmware-builtin")
+			}
 		}
+
+		if err := markPendingReboot(c); err != nil {
+			return err
+		}
+		defer func() {
+			if retErr != nil {
+				if sm, smErr := efivarBool(c, "SetupMode"); smErr == nil && sm == 1 {
+					_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
+				}
+			}
+		}()
 		if _, errOut, err := c.RunCmd("sbctl", args...); err != nil {
 			return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", formatCmdErr(errOut, err))
 		}
-
-	case pkErr == nil && kekErr == nil:
+	} else {
 		c.outln("Existing sbctl keys found in User Mode; appending Omarchy Root CA to db without replacing PK/KEK.")
-		dbVar := filepath.Join(c.EFIVarsDir, "db-"+efiSecDBGUID)
-		if _, err := os.Stat(dbVar); err == nil {
-			if _, err := c.LookPath("chattr"); err == nil {
-				_, _, _ = c.RunCmd("chattr", "-i", dbVar)
-			}
-		}
 		if _, errOut, err := c.RunCmd("sbctl", "enroll-keys", "--custom", "--append", "--partial", "db", "--ignore-immutable"); err != nil {
 			return fmt.Errorf("sbctl enroll-keys --append failed (%s). Existing keys were not modified", formatCmdErr(errOut, err))
 		}
-
-	default:
-		return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
 	}
 
 	enrolled, err = caInDB(c, caDER)
@@ -228,6 +245,17 @@ func resolveSBCTLPaths(c *Config) (keysDir, filesJSON string, err error) {
 			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return "", "", fmt.Errorf("inspect sbctl config %s: %w", c.SBCTLConf, statErr)
+		} else if c.SBCTLLegacyDir != "" {
+			if info, legacyErr := os.Stat(c.SBCTLLegacyDir); legacyErr == nil && info.IsDir() {
+				if keysDir == "" {
+					keysDir = filepath.Join(c.SBCTLLegacyDir, "keys")
+				}
+				if filesJSON == "" {
+					filesJSON = filepath.Join(c.SBCTLLegacyDir, "files.db")
+				}
+			} else if legacyErr != nil && !errors.Is(legacyErr, os.ErrNotExist) {
+				return "", "", fmt.Errorf("inspect legacy sbctl directory %s: %w", c.SBCTLLegacyDir, legacyErr)
+			}
 		}
 	}
 	if keysDir == "" {

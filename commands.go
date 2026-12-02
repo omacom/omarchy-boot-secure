@@ -106,25 +106,13 @@ func cmdEnable(c *Config, yes bool) error {
 		if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-enable"); err != nil {
 			return fmt.Errorf("failed to publish Secure Boot entries (firmware keys were not modified): %s", formatCmdErr(errOut, err))
 		}
-		if err := backupEFIVars(c); err != nil {
-			return err
-		}
-		if err := markPendingReboot(c); err != nil {
-			return err
-		}
 		if err := enrollCA(c, caDER); err != nil {
-			if sm, smErr := efivarBool(c, "SetupMode"); smErr == nil && sm == 1 {
-				_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
-			}
 			return err
 		}
 	} else {
 		// In User Mode firmware may already be enforcing owner keys. Back up
 		// and enroll/append CA FIRST so a refused or failed enrollment never
 		// overwrites the active owner-signed ESP loader.
-		if err := backupEFIVars(c); err != nil {
-			return err
-		}
 		if err := enrollCA(c, caDER); err != nil {
 			return err
 		}
