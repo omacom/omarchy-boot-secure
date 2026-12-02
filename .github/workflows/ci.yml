@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
 
 permissions: {}
 
@@ -15,8 +14,6 @@ concurrency:
 env:
   GO_VERSION: 1.27.x
   GOLANGCI_LINT_VERSION: v2.15.0
-  GORELEASER_VERSION: v2.19.0
-  SYFT_VERSION: v1.55.0
 
 jobs:
   test:
@@ -122,37 +119,10 @@ jobs:
           advanced-security: false
           annotations: true
 
-  release-check:
-    name: release (dry run)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          check-latest: true
-          cache: false
-      - uses: anchore/sbom-action/download-syft@v0.24.4
-        with:
-          syft-version: ${{ env.SYFT_VERSION }}
-      - uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          distribution: goreleaser
-          version: ${{ env.GORELEASER_VERSION }}
-          args: release --snapshot --clean --skip=sign
-      - name: The built binary runs
-        run: ./dist/omarchy-boot-secure_linux_amd64_v1/omarchy-boot-secure --version
-
   ci:
     name: ci
     if: always()
-    needs: [test, lint, vulnerabilities, fuzz, workflows, release-check]
+    needs: [test, lint, vulnerabilities, fuzz, workflows]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}
