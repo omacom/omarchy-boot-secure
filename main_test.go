@@ -1182,3 +1182,28 @@ func TestStatusValidatesType1ConfSemantics(t *testing.T) {
 		})
 	}
 }
+
+func TestFailedSetupModeEnrollClearsPendingRebootMarker(t *testing.T) {
+	h := newTestHarness(t)
+	h.backend = "limine"
+	if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+		t.Fatalf("expected --check failure on limine")
+	}
+	if !strings.Contains(h.stderr.String(), "omarchy-boot-switch") {
+		t.Fatalf("expected omarchy-boot-switch hint, got: %q", h.stderr.String())
+	}
+
+	h = newTestHarness(t)
+	h.enrollErr = errors.New("firmware rejected enrollment")
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected enable failure when enrollment fails")
+	}
+	// SetupMode stayed 1, so pending-reboot marker must be cleared and disable must succeed.
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected pending-reboot marker removed when SetupMode remained 1, err=%v", err)
+	}
+	h.stderr.Reset()
+	if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("expected disable to succeed after failed Setup Mode enrollment: %s", h.stderr.String())
+	}
+}

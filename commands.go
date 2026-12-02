@@ -101,6 +101,9 @@ func cmdEnable(c *Config, yes bool) error {
 			return err
 		}
 		if err := enrollCA(c, caDER); err != nil {
+			if sm, smErr := efivarBool(c, "SetupMode"); smErr == nil && sm == 1 {
+				_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
+			}
 			return err
 		}
 	} else {
