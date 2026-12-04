@@ -131,6 +131,7 @@ type testHarness struct {
 	enrollErr       error
 	onEnroll        func()
 	enrollLeaveSM1  bool
+	enrollDeferSM   bool
 	removeFileErr   error
 	sbverifyListErr error
 	sbctlConfJSON   string
@@ -378,7 +379,9 @@ func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error
 			}
 			existing = append(existing, staged)
 			writeFile(h.t, dbPath, buildX509ESLVar(existing...), 0o644)
-			if !h.enrollLeaveSM1 {
+			if h.enrollDeferSM {
+				writeFile(h.t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(staged), 0o644)
+			} else if !h.enrollLeaveSM1 {
 				writeEFIVarByte(h.t, h.cfg.EFIVarsDir, "SetupMode", 0)
 			}
 			return nil, nil, nil
@@ -794,6 +797,29 @@ func TestEnableRetriesPartialEnrollmentInSetupMode(t *testing.T) {
 	}
 	if !strings.Contains(h2.stderr.String(), "still in Setup Mode") {
 		t.Fatalf("unexpected stderr: %q", h2.stderr.String())
+	}
+}
+
+func TestEnableAcceptsFirmwareThatLeavesSetupModeAtNextBoot(t *testing.T) {
+	// HP and ASUS/AMI firmware take the PK but report SetupMode=1 until reboot.
+	h := newTestHarness(t)
+	h.enrollDeferSM = true
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("enable failed with PK enrolled and SetupMode still 1: %s", h.stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); err != nil {
+		t.Fatalf("pending reboot marker must survive: %v", err)
+	}
+
+	// A second run in the same boot must not enroll over the keys just written.
+	h.cmdLog = nil
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("re-running enable before the reboot failed: %s", h.stderr.String())
+	}
+	for _, cmd := range h.cmdLog {
+		if strings.HasPrefix(cmd, "sbctl enroll-keys") {
+			t.Fatalf("must not re-enroll with the PK already in: %v", h.cmdLog)
+		}
 	}
 }
 
