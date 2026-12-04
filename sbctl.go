@@ -129,6 +129,14 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 	// Only skip enrollment when BOTH CA is in db AND the platform key is in
 	// (protects against a partial prior run where db wrote before KEK/PK failed).
 	if enrolled && (setupMode == 0 || pkEnrolled(c)) {
+		// Keys that went in during this boot enforce at the next one. A run
+		// that failed the old Setup Mode readback removed the marker, so put
+		// it back before disable can pull the signed entries.
+		if setupMode == 1 {
+			if err := markPendingReboot(c); err != nil {
+				return err
+			}
+		}
 		c.outln("Omarchy Secure Boot Root CA is already enrolled in firmware db.")
 		return nil
 	}

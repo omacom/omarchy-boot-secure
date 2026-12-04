@@ -811,7 +811,12 @@ func TestEnableAcceptsFirmwareThatLeavesSetupModeAtNextBoot(t *testing.T) {
 		t.Fatalf("pending reboot marker must survive: %v", err)
 	}
 
-	// A second run in the same boot must not enroll over the keys just written.
+	// A second run in the same boot must not enroll over the keys just written,
+	// and restores the marker an older release removed on its false failure.
+	marker := filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
 	h.cmdLog = nil
 	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
 		t.Fatalf("re-running enable before the reboot failed: %s", h.stderr.String())
@@ -820,6 +825,9 @@ func TestEnableAcceptsFirmwareThatLeavesSetupModeAtNextBoot(t *testing.T) {
 		if strings.HasPrefix(cmd, "sbctl enroll-keys") {
 			t.Fatalf("must not re-enroll with the PK already in: %v", h.cmdLog)
 		}
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("retry must restore the pending reboot marker: %v", err)
 	}
 }
 
