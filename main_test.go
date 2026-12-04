@@ -583,7 +583,7 @@ func TestPreflightChecks(t *testing.T) {
 	}{
 		{"wrong_arch", func(h *testHarness) { h.cfg.Arch = "riscv64" }, "x86_64 and aarch64 only"},
 		{"bios_mode", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "firmware", "efi")) }, "BIOS mode"},
-		{"limine_backend", func(h *testHarness) { h.backend = "limine" }, "omarchy-update-secure-bootloader"},
+		{"limine_backend", func(h *testHarness) { h.backend = "limine" }, "Setup > Security > Secure Boot"},
 		{"phase_staged", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=staged\n"), 0o644)
 		}, "phase=staged"},
