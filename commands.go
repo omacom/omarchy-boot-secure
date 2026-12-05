@@ -90,7 +90,16 @@ func cmdEnable(c *Config, yes bool) error {
 
 	mode, err := firmwareKeyWriteMode(c)
 	if err != nil {
-		return fmt.Errorf("read firmware key state: %w", err)
+		// Audit firmware can keep hiding SetupMode after a successful
+		// enrollment. If the CA and PK are already in place, a repeat enable
+		// only needs the idempotent signed entries and guard; take the User
+		// Mode path so enrollCA skips the keys and the Audit writer never
+		// replaces an existing PK.
+		if enrolled, caErr := caInDB(c, caDER); caErr == nil && enrolled && pkEnrolled(c) {
+			mode = keyWriteUser
+		} else {
+			return fmt.Errorf("read firmware key state: %w", err)
+		}
 	}
 
 	if mode != keyWriteUser {

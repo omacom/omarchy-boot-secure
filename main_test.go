@@ -2188,6 +2188,29 @@ func TestEnableInAuditMode(t *testing.T) {
 	}
 }
 
+func TestEnableRepeatAfterAuditEnrollment(t *testing.T) {
+	h := newTestHarness(t)
+	enterAuditMode(t, h)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("first enable failed: %s", h.stderr.String())
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+
+	// Audit firmware still hides SetupMode and now has a PK. A repeat enable
+	// must finish the idempotent entries/guard without touching the keys.
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("repeat enable failed: %s", h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "already enrolled") {
+		t.Fatalf("repeat enable did not report the enrolled CA:\n%s", h.stdout.String())
+	}
+	if !pkEnrolled(h.cfg) {
+		t.Fatal("PK disappeared after repeat enable")
+	}
+}
+
 func TestWriteEFIAuthAttributes(t *testing.T) {
 	h := newTestHarness(t)
 	h.cfg.EFIVarsDir = t.TempDir()
