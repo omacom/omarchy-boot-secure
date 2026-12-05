@@ -39,6 +39,63 @@ func efivarBool(c *Config, name string) (byte, error) {
 	return raw[4], nil
 }
 
+// keyWriteMode describes what the firmware currently permits and how keys have
+// to be enrolled.
+type keyWriteMode int
+
+const (
+	keyWriteUser  keyWriteMode = iota // SetupMode=0: append the CA to db only.
+	keyWriteSetup                     // SetupMode=1: sbctl enrolls PK, KEK and db.
+	keyWriteAudit                     // SetupMode hidden with no PK: Audit Mode.
+)
+
+// firmwareKeyWriteMode reads the firmware state and decides how enrollment
+// must proceed. Some firmware (for example the Dell InsydeH2O build on the XPS
+// 13 DX13260) cannot reach Setup Mode at all: clearing the keys leaves Audit
+// Mode with no Platform Key and no SetupMode variable. Audit Mode permits
+// unauthenticated policy writes, but sbctl refuses when SetupMode is
+// unreadable, so that case needs the export-and-write path (keyWriteAudit).
+func firmwareKeyWriteMode(c *Config) (keyWriteMode, error) {
+	setupMode, err := efivarBool(c, "SetupMode")
+	if err == nil {
+		if setupMode == 1 {
+			return keyWriteSetup, nil
+		}
+		return keyWriteUser, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return keyWriteUser, err
+	}
+	// SetupMode is absent. That is only safe while firmware is not enforcing
+	// and no Platform Key is enrolled, which is the Audit Mode state. A PK
+	// variable that exists but cannot be parsed still counts as enrolled, and
+	// an unreadable PK is an unknown state rather than permission to write.
+	present, pkErr := pkPresent(c)
+	if pkErr != nil {
+		return keyWriteUser, pkErr
+	}
+	if present {
+		return keyWriteUser, err
+	}
+	if secureBoot, sbErr := efivarBool(c, "SecureBoot"); sbErr == nil && secureBoot == 0 {
+		return keyWriteAudit, nil
+	}
+	return keyWriteUser, err
+}
+
+// pkPresent reports whether a Platform Key variable exists. Anything other
+// than "not found" is an unknown firmware state and is returned to the caller.
+func pkPresent(c *Config) (bool, error) {
+	_, err := os.Stat(filepath.Join(c.EFIVarsDir, "PK-"+efiGlobalGUID))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
 // parseESLCerts parses UEFI EFI_SIGNATURE_LIST structures from an efivarfs
 // payload (4-byte attribute prefix + concatenated EFI_SIGNATURE_LIST records)
 // and returns every X.509 DER certificate entry.

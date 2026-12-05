@@ -88,14 +88,14 @@ func cmdEnable(c *Config, yes bool) error {
 		return err
 	}
 
-	setupMode, err := efivarBool(c, "SetupMode")
+	mode, err := firmwareKeyWriteMode(c)
 	if err != nil {
-		return fmt.Errorf("read UEFI SetupMode state: %w", err)
+		return fmt.Errorf("read firmware key state: %w", err)
 	}
 
-	if setupMode == 1 {
-		// In Setup Mode firmware is not enforcing yet. Publish the signed
-		// loader and Type 1 entries FIRST so a power loss right after PK
+	if mode != keyWriteUser {
+		// In Setup or Audit Mode firmware is not enforcing yet. Publish the
+		// signed loader and Type 1 entries FIRST so a power loss right after PK
 		// enrollment never leaves an unsigned default entry selected.
 		if err := untrackSBCTLPaths(c); err != nil {
 			return err
@@ -106,14 +106,14 @@ func cmdEnable(c *Config, yes bool) error {
 		if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-enable"); err != nil {
 			return fmt.Errorf("failed to publish Secure Boot entries (firmware keys were not modified): %s", formatCmdErr(errOut, err))
 		}
-		if err := enrollCA(c, caDER); err != nil {
+		if err := enrollCA(c, caDER, mode); err != nil {
 			return err
 		}
 	} else {
 		// In User Mode firmware may already be enforcing owner keys. Back up
 		// and enroll/append CA FIRST so a refused or failed enrollment never
 		// overwrites the active owner-signed ESP loader.
-		if err := enrollCA(c, caDER); err != nil {
+		if err := enrollCA(c, caDER, mode); err != nil {
 			return err
 		}
 		if err := untrackSBCTLPaths(c); err != nil {
@@ -403,15 +403,17 @@ func cmdStatus(c *Config) error {
 	// 2. firmware secure boot
 	sb, sbErr := efivarBool(c, "SecureBoot")
 	sm, smErr := efivarBool(c, "SetupMode")
-	if sbErr != nil {
-		sb = 0
+	sbText := "missing"
+	if sbErr == nil {
+		sbText = strconv.FormatUint(uint64(sb), 10)
 	}
-	if smErr != nil {
-		sm = 1
+	smText := "missing"
+	if smErr == nil {
+		smText = strconv.FormatUint(uint64(sm), 10)
 	}
 	check(sbErr == nil && smErr == nil && sb == 1 && sm == 0,
 		"firmware secure boot",
-		fmt.Sprintf("SecureBoot=%d SetupMode=%d", sb, sm))
+		fmt.Sprintf("SecureBoot=%s SetupMode=%s", sbText, smText))
 
 	// 3. omarchy CA in db
 	caDER, caHex, caErr := verifyCA(c)
