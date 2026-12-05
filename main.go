@@ -61,6 +61,7 @@ type Config struct {
 	Now            func() time.Time
 	LookPath       func(file string) (string, error)
 	RunCmd         func(name string, args ...string) (stdout, stderr []byte, err error)
+	RunCmdInDir    func(dir, name string, args ...string) (stdout, stderr []byte, err error)
 	RunInteractive func(name string, args ...string) error
 }
 
@@ -182,12 +183,22 @@ func defaultConfig() *Config {
 		Now:              func() time.Time { return time.Now().UTC() },
 		LookPath:         exec.LookPath,
 		RunCmd:           defaultRunCmd,
+		RunCmdInDir:      defaultRunCmdInDir,
 		RunInteractive:   defaultRunInteractive,
 	}
 }
 
 func defaultRunCmd(name string, args ...string) ([]byte, []byte, error) {
+	return runCmdInDir("", name, args...)
+}
+
+func defaultRunCmdInDir(dir, name string, args ...string) ([]byte, []byte, error) {
+	return runCmdInDir(dir, name, args...)
+}
+
+func runCmdInDir(dir, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.Command(name, args...) //nolint:gosec,noctx // invokes fixed system binaries (sbctl, sbverify, omarchy-boot-sync, etc.)
+	cmd.Dir = dir
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
