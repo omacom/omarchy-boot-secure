@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2262,5 +2263,108 @@ func TestAuditExportWithoutCAStopsBeforePK(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pending reboot marker must be removed when no PK was written, err=%v", err)
+	}
+}
+
+func TestFirmwareKeyWriteModeExplicitAuditWithSetupModeZero(t *testing.T) {
+	h := newTestHarness(t)
+	h.cfg.EFIVarsDir = t.TempDir()
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "AuditMode", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 0)
+
+	mode, err := firmwareKeyWriteMode(h.cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mode != keyWriteAudit {
+		t.Fatalf("got mode %v, want keyWriteAudit", mode)
+	}
+
+	// With PK present, SetupMode=0 must stay User Mode even if AuditMode=1.
+	if err := os.WriteFile(filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), []byte{0x27, 0, 0, 0, 1}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mode, err = firmwareKeyWriteMode(h.cfg)
+	if err != nil {
+		t.Fatalf("unexpected error with PK: %v", err)
+	}
+	if mode != keyWriteUser {
+		t.Fatalf("got mode %v with PK present, want keyWriteUser", mode)
+	}
+}
+
+func TestWriteEFIAuthOverwritesExistingVariable(t *testing.T) {
+	h := newTestHarness(t)
+	h.cfg.EFIVarsDir = t.TempDir()
+	path := filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID)
+	if err := os.WriteFile(path, []byte{0x27, 0, 0, 0, 0xaa}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte{0xde, 0xad, 0xbe, 0xef}
+	if err := writeEFIAuth(h.cfg, "db", efiSecDBGUID, payload); err != nil {
+		t.Fatalf("writeEFIAuth on existing file failed: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back failed: %v", err)
+	}
+	want := append([]byte{0x27, 0, 0, 0}, payload...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %x, want %x", got, want)
+	}
+}
+
+func TestClearEFIVarImmutableWith(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db-"+efiSecDBGUID)
+	if err := os.WriteFile(path, []byte{0x27, 0, 0, 0, 1}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Immutable bit present: clears only FS_IMMUTABLE_FL and restores full original flags.
+	var calls []struct {
+		req uintptr
+		val int32
+	}
+	const initial int32 = fsImmutableFL | 0x80000
+	restore, err := clearEFIVarImmutableWith(path, func(_, req uintptr, val *int32) syscall.Errno {
+		if req == fsIOCGetFlags {
+			*val = initial
+			return 0
+		}
+		calls = append(calls, struct {
+			req uintptr
+			val int32
+		}{req, *val})
+		return 0
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(calls) != 1 || calls[0].req != fsIOCSetFlags || calls[0].val != 0x80000 {
+		t.Fatalf("unexpected clear ioctl calls: %+v", calls)
+	}
+	restore()
+	if len(calls) != 2 || calls[1].req != fsIOCSetFlags || calls[1].val != initial {
+		t.Fatalf("unexpected restore ioctl calls: %+v", calls)
+	}
+
+	// Non-efivarfs ENOTTY is ignored cleanly.
+	restore, err = clearEFIVarImmutableWith(path, func(_, _ uintptr, _ *int32) syscall.Errno {
+		return syscall.ENOTTY
+	})
+	if err != nil {
+		t.Fatalf("ENOTTY should be ignored, got: %v", err)
+	}
+	restore()
+
+	// Real ioctl failure (EPERM) fails closed.
+	_, err = clearEFIVarImmutableWith(path, func(_, _ uintptr, _ *int32) syscall.Errno {
+		return syscall.EPERM
+	})
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM, got: %v", err)
 	}
 }

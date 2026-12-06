@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+	"unsafe"
 )
 
 const (
@@ -353,21 +355,83 @@ func removePendingRebootUnlessPKEnrolled(c *Config) {
 	_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
 }
 
-const efiVarAuthAttributes = 0x1 | 0x2 | 0x4 | 0x20 // NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS | TIME_BASED_AUTH
+const (
+	efiVarAuthAttributes = 0x1 | 0x2 | 0x4 | 0x20 // NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS | TIME_BASED_AUTH
+	fsIOCGetFlags        = 0x80086601             // _IOR('f', 1, long) on 64-bit Linux (amd64/arm64)
+	fsIOCSetFlags        = 0x40086602             // _IOW('f', 2, long) on 64-bit Linux (amd64/arm64)
+	fsImmutableFL        = 0x10                   // FS_IMMUTABLE_FL
+)
+
+// clearEFIVarImmutable clears FS_IMMUTABLE_FL on an existing efivarfs variable
+// so a retry after a partial enrollment or PK-only key clear can overwrite db
+// or KEK without hitting EPERM. Non-efivarfs filesystems (such as tmpfs/ext4 in
+// unit tests) return ENOTTY/EOPNOTSUPP/EINVAL and are ignored.
+func efivarIoctl(fd, req uintptr, val *int32) syscall.Errno {
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(unsafe.Pointer(val))) //nolint:gosec // standard Linux FS_IOC_GETFLAGS/FS_IOC_SETFLAGS ioctl
+	return errno
+}
+
+func clearEFIVarImmutable(path string) (func(), error) {
+	return clearEFIVarImmutableWith(path, efivarIoctl)
+}
+
+func clearEFIVarImmutableWith(path string, ioctlFn func(fd, req uintptr, val *int32) syscall.Errno) (func(), error) {
+	f, err := os.Open(path) //nolint:gosec // path is an efivarfs entry under Config.EFIVarsDir
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return func() {}, nil
+		}
+		return nil, err
+	}
+	defer f.Close() //nolint:errcheck // read-only descriptor used only for ioctl
+
+	var flags int32
+	if errno := ioctlFn(f.Fd(), fsIOCGetFlags, &flags); errno != 0 {
+		if errors.Is(errno, syscall.ENOTTY) || errors.Is(errno, syscall.EOPNOTSUPP) || errors.Is(errno, syscall.EINVAL) {
+			return func() {}, nil
+		}
+		return nil, errno
+	}
+	if flags&fsImmutableFL == 0 {
+		return func() {}, nil
+	}
+
+	cleared := flags &^ fsImmutableFL
+	if errno := ioctlFn(f.Fd(), fsIOCSetFlags, &cleared); errno != 0 {
+		return nil, errno
+	}
+
+	restore := func() {
+		rf, rErr := os.Open(path) //nolint:gosec // path is an efivarfs entry under Config.EFIVarsDir
+		if rErr != nil {
+			return
+		}
+		defer rf.Close() //nolint:errcheck // best-effort restore of efivarfs immutable flag
+		restored := flags
+		_ = ioctlFn(rf.Fd(), fsIOCSetFlags, &restored)
+	}
+	return restore, nil
+}
 
 // writeEFIAuth writes a signed EFI update (EFI_VARIABLE_AUTHENTICATION_2) to
-// efivarfs in one write, prefixed by the variable attributes. Audit Mode has no
-// Platform Key, so the variable is created fresh.
+// efivarfs in one write, prefixed by the variable attributes. Clears and
+// restores FS_IMMUTABLE_FL if the variable already exists (for example after a
+// partial prior enrollment or on firmware where only PK was cleared).
 func writeEFIAuth(c *Config, name, guid string, data []byte) error {
 	if len(data) == 0 {
 		return errors.New("empty authenticated update")
 	}
 	path := filepath.Join(c.EFIVarsDir, name+"-"+guid)
+	restoreImmutable, err := clearEFIVarImmutable(path)
+	if err != nil {
+		return err
+	}
+	defer restoreImmutable()
+
 	buf := make([]byte, 4+len(data))
 	binary.LittleEndian.PutUint32(buf, efiVarAuthAttributes)
 	copy(buf[4:], data)
-	// No O_TRUNC: efivarfs replaces the whole variable on write. The Audit path
-	// only writes variables that are absent, so there is no stale tail to clear.
+	// No O_TRUNC: efivarfs replaces the whole variable on write.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o644) //nolint:gosec // efivarfs requires these bits
 	if err != nil {
 		return err

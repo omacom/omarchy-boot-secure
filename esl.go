@@ -61,6 +61,14 @@ func firmwareKeyWriteMode(c *Config) (keyWriteMode, error) {
 		if setupMode == 1 {
 			return keyWriteSetup, nil
 		}
+		// Some firmware reports SetupMode=0 while exposing AuditMode=1 with no PK.
+		if auditMode, aErr := efivarBool(c, "AuditMode"); aErr == nil && auditMode == 1 {
+			if present, pkErr := pkPresent(c); pkErr == nil && !present {
+				if secureBoot, sbErr := efivarBool(c, "SecureBoot"); sbErr == nil && secureBoot == 0 {
+					return keyWriteAudit, nil
+				}
+			}
+		}
 		return keyWriteUser, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
