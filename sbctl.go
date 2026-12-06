@@ -417,7 +417,7 @@ func clearEFIVarImmutableWith(path string, ioctlFn func(fd, req uintptr, val *in
 // efivarfs in one write, prefixed by the variable attributes. Clears and
 // restores FS_IMMUTABLE_FL if the variable already exists (for example after a
 // partial prior enrollment or on firmware where only PK was cleared).
-func writeEFIAuth(c *Config, name, guid string, data []byte) error {
+func writeEFIAuth(c *Config, name, guid string, data []byte) (retErr error) {
 	if len(data) == 0 {
 		return errors.New("empty authenticated update")
 	}
@@ -436,7 +436,11 @@ func writeEFIAuth(c *Config, name, guid string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close() //nolint:errcheck // close error is not meaningful for efivarfs
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 	n, err := f.Write(buf)
 	if err != nil {
 		return err
