@@ -438,7 +438,7 @@ func TestVersionAndUsage(t *testing.T) {
 		t.Fatalf("unexpected version output: %q", h.stdout.String())
 	}
 
-	for _, args := range [][]string{nil, {"bogus"}, {"enable", "--bogus"}, {"disable", "--bogus"}, {"status", "extra"}, {"--check", "extra"}} {
+	for _, args := range [][]string{nil, {"bogus"}, {"enable", "--bogus"}, {"disable", "--bogus"}, {"guard-sbctl", "extra"}, {"status", "extra"}, {"--check", "extra"}} {
 		h.stderr.Reset()
 		if rc := run(args, h.cfg); rc != 2 {
 			t.Fatalf("args=%v rc=%d, want 2", args, rc)
@@ -737,7 +737,7 @@ func TestPreflightPackageHintBoundaries(t *testing.T) {
 }
 
 func TestRootRequirement(t *testing.T) {
-	for _, args := range [][]string{{"enable", "--yes"}, {"disable", "--yes"}} {
+	for _, args := range [][]string{{"enable", "--yes"}, {"disable", "--yes"}, {"guard-sbctl"}} {
 		h := newTestHarness(t)
 		h.cfg.Euid = func() int { return 1000 }
 		if rc := run(args, h.cfg); rc != 1 {
@@ -1110,7 +1110,7 @@ func TestSBCTLFilesJSONCleanup(t *testing.T) {
 }
 
 func TestManagedSBCTLPostGuard(t *testing.T) {
-	t.Run("install_execute_and_remove", func(t *testing.T) {
+	t.Run("install_execute_and_keep_on_disable", func(t *testing.T) {
 		h := newTestHarness(t)
 		delegateLog := filepath.Join(h.root, "delegated.log")
 		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\necho \"$1\" >> \""+delegateLog+"\"\n"), 0o755)
@@ -1180,12 +1180,18 @@ grep -q "SIGNED-BY-OMARCHY-CA" "$target"
 
 		// Simulate reboot (new boot_id) before normal disable.
 		writeFile(t, h.cfg.ProcBootID, []byte("22222222-2222-2222-2222-222222222222\n"), 0o644)
-		// Disable removes managed guard.
+		// Disable keeps the managed guard in place because local sbctl keys
+		// remain on disk; without it, the next mkinitcpio rebuild re-signs
+		// Omarchy kernels in place.
 		if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
 			t.Fatalf("disable failed: %s", h.stderr.String())
 		}
-		if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected managed guard removed on disable, err=%v", err)
+		kept, err := os.ReadFile(guard)
+		if err != nil {
+			t.Fatalf("expected managed guard preserved on disable, err=%v", err)
+		}
+		if !strings.Contains(string(kept), sbctlPostGuardMarker) {
+			t.Fatalf("preserved guard missing marker:\n%s", string(kept))
 		}
 	})
 
@@ -1273,7 +1279,7 @@ func TestStatusAll14Checks(t *testing.T) {
 		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
 		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
 		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\n"), 0o755)
-		if err := installSBCTLPostGuard(h.cfg); err != nil {
+		if _, err := installSBCTLPostGuard(h.cfg); err != nil {
 			t.Fatal(err)
 		}
 		return h
@@ -2367,4 +2373,132 @@ func TestClearEFIVarImmutableWith(t *testing.T) {
 	if !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("expected EPERM, got: %v", err)
 	}
+}
+
+func TestGuardSBCTL(t *testing.T) {
+	t.Run("installs_and_is_idempotent", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("guard-sbctl failed: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		data, err := os.ReadFile(guard)
+		if err != nil {
+			t.Fatalf("guard missing after guard-sbctl: %v", err)
+		}
+		if !strings.Contains(string(data), sbctlPostGuardMarker) {
+			t.Fatalf("guard missing marker:\n%s", string(data))
+		}
+		if !strings.Contains(h.stdout.String(), "Installed") {
+			t.Fatalf("unexpected stdout: %q", h.stdout.String())
+		}
+
+		beforeInfo, err := os.Stat(guard)
+		if err != nil {
+			t.Fatalf("stat guard before repeat: %v", err)
+		}
+		h.stdout.Reset()
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("repeat guard-sbctl failed: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		if !strings.Contains(h.stdout.String(), "already guarded") {
+			t.Fatalf("expected idempotent message, got %q", h.stdout.String())
+		}
+		afterInfo, err := os.Stat(guard)
+		if err != nil {
+			t.Fatalf("stat guard after repeat: %v", err)
+		}
+		if !os.SameFile(beforeInfo, afterInfo) {
+			t.Fatalf("repeat guard-sbctl rewrote an already matching guard file")
+		}
+	})
+
+	t.Run("noop_when_usr_hook_missing", func(t *testing.T) {
+		h := newTestHarness(t)
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("guard-sbctl without usr hook failed: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		if !strings.Contains(h.stdout.String(), "not installed") {
+			t.Fatalf("unexpected stdout: %q", h.stdout.String())
+		}
+		if _, err := os.Stat(filepath.Join(h.cfg.InitcpioPostDir, "sbctl")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("must not create guard when usr hook missing, err=%v", err)
+		}
+	})
+
+	t.Run("refuses_custom_hook", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+		custom := "#!/usr/bin/bash\n# user custom hook\n"
+		writeFile(t, guard, []byte(custom), 0o755)
+
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc == 0 {
+			t.Fatalf("expected guard-sbctl refusal on custom hook")
+		}
+		if !strings.Contains(h.stderr.String(), "refusing to overwrite custom") {
+			t.Fatalf("unexpected stderr: %q", h.stderr.String())
+		}
+		if got, _ := os.ReadFile(guard); string(got) != custom {
+			t.Fatalf("custom hook was modified")
+		}
+		h.stdout.Reset()
+		_ = run([]string{"status"}, h.cfg)
+		if strings.Contains(h.stdout.String(), "guard-sbctl") {
+			t.Fatalf("status must not suggest guard-sbctl when custom hook exists:\n%s", h.stdout.String())
+		}
+		if !strings.Contains(h.stdout.String(), "refusing to overwrite custom") {
+			t.Fatalf("status should report custom hook:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("restores_non_executable_managed_guard", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+		writeFile(t, guard, []byte("#!/usr/bin/bash\n"+sbctlPostGuardMarker+"\n"), 0o644)
+
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("guard-sbctl failed on non-exec managed guard: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		info, err := os.Stat(guard)
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("expected executable 0755 guard, info=%v err=%v", info, err)
+		}
+	})
+}
+
+func TestPreflightExtraSignatureGuidesGuardSBCTL(t *testing.T) {
+	t.Run("unguarded_usr_hook_instructs_guard_sbctl_first", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure on extra signature")
+		}
+		stderr := h.stderr.String()
+		if !strings.Contains(stderr, "sudo omarchy-boot-secure guard-sbctl") {
+			t.Fatalf("expected guard-sbctl recovery hint when hook is unguarded, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("already_guarded_omits_guard_sbctl_step", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		if _, err := installSBCTLPostGuard(h.cfg); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure on extra signature")
+		}
+		stderr := h.stderr.String()
+		if strings.Contains(stderr, "guard-sbctl") {
+			t.Fatalf("must not mention guard-sbctl when hook is already guarded, got:\n%s", stderr)
+		}
+	})
 }

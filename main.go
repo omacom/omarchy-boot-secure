@@ -358,7 +358,7 @@ func confirmPrompt(c *Config, prompt string) (bool, error) {
 }
 
 func usageText() string {
-	return "Usage: omarchy-boot-secure --check | enable [--yes] | disable [--yes] [--force] | status | --version\n"
+	return "Usage: omarchy-boot-secure --check | enable [--yes] | disable [--yes] [--force] | guard-sbctl | status | --version\n"
 }
 
 func run(args []string, c *Config) int {
@@ -408,6 +408,12 @@ func run(args []string, c *Config) int {
 			}
 		}
 		err = cmdDisable(c, yes, force)
+	case "guard-sbctl":
+		if len(args) != 1 {
+			c.errf("%s", usageText())
+			return 2
+		}
+		err = cmdGuardSBCTL(c)
 	case "status":
 		if len(args) != 1 {
 			c.errf("%s", usageText())

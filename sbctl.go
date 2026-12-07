@@ -714,30 +714,30 @@ func checkSBCTLPostGuardWritable(c *Config) error {
 	return nil
 }
 
-func installSBCTLPostGuard(c *Config) error {
+func installSBCTLPostGuard(c *Config) (bool, error) {
 	if _, err := os.Stat(c.UsrSBCTLPost); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
+		return false, fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
 	}
 	if err := checkSBCTLPostGuardWritable(c); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.MkdirAll(c.InitcpioPostDir, 0o755); err != nil { //nolint:gosec // /etc/initcpio/post requires 0755
-		return fmt.Errorf("create %s: %w", c.InitcpioPostDir, err)
+		return false, fmt.Errorf("create %s: %w", c.InitcpioPostDir, err)
 	}
 
 	qCAPEM, err := shellQuote(c.CAPEM)
 	if err != nil {
-		return err
+		return false, err
 	}
 	qUsrPost, err := shellQuote(c.UsrSBCTLPost)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	script := fmt.Sprintf(`#!/usr/bin/bash
+	script := []byte(fmt.Sprintf(`#!/usr/bin/bash
 %s
 KERNEL_FILE="$1"
 UKI_FILE="$3"
@@ -754,38 +754,33 @@ fi
 if [[ -x %s ]]; then
   exec %s "$@"
 fi
-`, sbctlPostGuardMarker, qCAPEM, qCAPEM, qUsrPost, qUsrPost)
+`, sbctlPostGuardMarker, qCAPEM, qCAPEM, qUsrPost, qUsrPost))
 
 	guard := filepath.Join(c.InitcpioPostDir, "sbctl")
-	if err := atomicWriteFile(guard, []byte(script), 0o755); err != nil {
-		return fmt.Errorf("write %s: %w", guard, err)
+	if info, err := os.Lstat(guard); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o755 {
+		if existing, readErr := readSystemFile(guard); readErr == nil && bytes.Equal(existing, script) {
+			return false, nil
+		}
 	}
-	return syncDir(c.InitcpioPostDir)
+	if err := atomicWriteFile(guard, script, 0o755); err != nil {
+		return false, fmt.Errorf("write %s: %w", guard, err)
+	}
+	if err := syncDir(c.InitcpioPostDir); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func removeSBCTLPostGuard(c *Config) error {
+// isSBCTLPostGuarded reports whether the managed /etc/initcpio/post/sbctl hook
+// is present and executable.
+func isSBCTLPostGuarded(c *Config) bool {
 	guard := filepath.Join(c.InitcpioPostDir, "sbctl")
 	info, err := os.Lstat(guard)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("inspect %s: %w", guard, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return false
 	}
 	data, err := readSystemFile(guard)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", guard, err)
-	}
-	if !isManagedGuardContent(data) {
-		return nil
-	}
-	if err := os.Remove(guard); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s: %w", guard, err)
-	}
-	return nil
+	return err == nil && isManagedGuardContent(data)
 }
 
 func formatCmdErr(errOut []byte, err error) string {
