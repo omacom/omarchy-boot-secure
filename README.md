@@ -6,14 +6,16 @@ Opt-in Secure Boot setup, teardown, and posture verification for Omarchy on x86_
 
 Do not download or execute a standalone copy of this binary directly.
 
-Install the `omarchy-boot-secure` package in Omarchy instead.
+Install the `omarchy-boot-secure` package in Omarchy instead:
+
+- `omarchy-boot-secure --check-hardware` — verify UEFI, model support, TPM 2.0 (SHA-256 PCR bank), hardware IOMMU, and DKMS absence before switching off Limine; does not require `systemd-boot`, signing tools, or the Root CA, and runs without root unless reading `/sys/firmware/acpi/tables/IORT` or `/var/lib/dkms` is denied by permissions
+- `omarchy-boot-secure --check` — run full preflight (hardware checks plus active `systemd-boot`, signing tools, Root CA, and stored boot images)
+- `omarchy-boot-secure enable [--yes]` / `disable [--yes] [--force]` / `status` / `--version`
 
 ## Requirements
 
-- x86_64 or aarch64 UEFI machine running `systemd-boot` (`phase=active`)
-- TPM 2.0 (with an active SHA-256 PCR bank) and hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMU)
-- `sbctl`, `sbverify` (`sbsigntools`), `efibootmgr`, and `omarchy-boot-sync`
-- Omarchy Secure Boot Root CA at `/usr/share/omarchy/default/boot/omarchy-secure-boot-ca.{der,pem}`
+- Hardware check (`--check-hardware`): x86_64 or aarch64 UEFI machine with TPM 2.0 (active SHA-256 PCR bank), hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMU), and no active DKMS modules; root is only needed if ACPI `IORT` or `/var/lib/dkms` is unreadable by the caller
+- Full setup and `--check`: active `systemd-boot` (`phase=active`), `sbctl`, `sbverify` (`sbsigntools`), `efibootmgr`, `omarchy-boot-sync`, and the Omarchy Secure Boot Root CA at `/usr/share/omarchy/default/boot/omarchy-secure-boot-ca.{der,pem}`
 
 ## Build and test
 
