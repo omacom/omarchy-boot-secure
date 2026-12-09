@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+	"unsafe"
 )
 
 const (
@@ -116,23 +119,18 @@ func hasDefaultEFIVars(c *Config) (bool, error) {
 	return false, nil
 }
 
-func enrollCA(c *Config, caDER []byte) (retErr error) {
-	setupMode, err := efivarBool(c, "SetupMode")
-	if err != nil {
-		return fmt.Errorf("read UEFI SetupMode state: %w", err)
-	}
-
+func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 	enrolled, err := caInDB(c, caDER)
 	if err != nil {
 		return fmt.Errorf("inspect firmware db: %w", err)
 	}
 	// Only skip enrollment when BOTH CA is in db AND the platform key is in
 	// (protects against a partial prior run where db wrote before KEK/PK failed).
-	if enrolled && (setupMode == 0 || pkEnrolled(c)) {
+	if enrolled && (mode == keyWriteUser || pkEnrolled(c)) {
 		// Keys that went in during this boot enforce at the next one. A run
 		// that failed the old Setup Mode readback removed the marker, so put
 		// it back before disable can pull the signed entries.
-		if setupMode == 1 {
+		if mode != keyWriteUser {
 			if err := markPendingReboot(c); err != nil {
 				return err
 			}
@@ -146,11 +144,12 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 		return err
 	}
 
-	_, pkErr := os.Stat(filepath.Join(keysDir, "PK", "PK.key"))
-	_, kekErr := os.Stat(filepath.Join(keysDir, "KEK", "KEK.key"))
-
-	if setupMode != 1 && (pkErr != nil || kekErr != nil) {
-		return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+	if mode == keyWriteUser {
+		_, pkErr := os.Stat(filepath.Join(keysDir, "PK", "PK.key"))
+		_, kekErr := os.Stat(filepath.Join(keysDir, "KEK", "KEK.key"))
+		if pkErr != nil || kekErr != nil {
+			return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+		}
 	}
 
 	if err := backupEFIVars(c); err != nil {
@@ -166,50 +165,56 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 		return fmt.Errorf("stage Omarchy CA for sbctl: %w", err)
 	}
 
-	if setupMode == 1 {
+	switch mode {
+	case keyWriteSetup, keyWriteAudit:
 		// sbctl always enrolls its local PK, KEK, and db certificate alongside
 		// --custom db certificates. Per TCG PC Client PFP 1.06 §3.3.4.8, PCR 7
 		// measures the full PK, KEK, db, and dbx contents (so enrollment changes
 		// PCR 7 per machine and affects PCR 7-bound TPM unlocks); only the
 		// per-image EV_EFI_VARIABLE_AUTHORITY events record the verifying
 		// certificate (Omarchy Root CA). UEFI dbx updates remain managed by fwupd.
-		_, dbErr := os.Stat(filepath.Join(keysDir, "db", "db.key"))
-		if pkErr != nil || kekErr != nil || dbErr != nil {
-			if _, errOut, err := c.RunCmd("sbctl", "create-keys"); err != nil {
-				return fmt.Errorf("sbctl create-keys failed: %s", formatCmdErr(errOut, err))
-			}
-		} else {
-			c.outf("Keeping existing sbctl keys in %s.\n", keysDir)
+		if err := ensureSBCTLKeys(c, keysDir); err != nil {
+			return err
 		}
 
-		args := []string{"enroll-keys", "--microsoft", "--custom", "--ignore-immutable"}
-		// Skip --firmware-builtin on ASUS/Gigabyte: some boards write duplicate
-		// builtin-db entries into Vendor Keys and reject boot with a Secure Boot
-		// Violation before systemd-boot loads.
-		if !isASUSOrGigabyte(c) {
-			hasDefaults, defErr := hasDefaultEFIVars(c)
-			if defErr != nil {
-				return defErr
+		if mode == keyWriteSetup {
+			args, err := sbctlEnrollArgs(c, keyWriteSetup)
+			if err != nil {
+				return err
 			}
-			if hasDefaults {
-				args = append(args, "--firmware-builtin")
+
+			if err := markPendingReboot(c); err != nil {
+				return err
 			}
+			defer func() {
+				if retErr != nil {
+					if sm, smErr := efivarBool(c, "SetupMode"); smErr == nil && sm == 1 {
+						_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
+					}
+				}
+			}()
+			if _, errOut, err := c.RunCmd("sbctl", args...); err != nil {
+				return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", formatCmdErr(errOut, err))
+			}
+			break
 		}
 
+		// Audit Mode permits unauthenticated policy writes but does not expose
+		// SetupMode, which sbctl requires. Export the signed updates and write
+		// them ourselves, db -> verify -> KEK -> PK.
 		if err := markPendingReboot(c); err != nil {
 			return err
 		}
 		defer func() {
 			if retErr != nil {
-				if sm, smErr := efivarBool(c, "SetupMode"); smErr == nil && sm == 1 {
-					_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
-				}
+				removePendingRebootUnlessPKEnrolled(c)
 			}
 		}()
-		if _, errOut, err := c.RunCmd("sbctl", args...); err != nil {
-			return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", formatCmdErr(errOut, err))
+		if err := enrollCAInAuditMode(c, caDER); err != nil {
+			return err
 		}
-	} else {
+
+	case keyWriteUser:
 		c.outln("Existing sbctl keys found in User Mode; appending Omarchy Root CA to db without replacing PK/KEK.")
 		if _, errOut, err := c.RunCmd("sbctl", "enroll-keys", "--custom", "--append", "--partial", "db", "--ignore-immutable"); err != nil {
 			return fmt.Errorf("sbctl enroll-keys --append failed (%s). Existing keys were not modified", formatCmdErr(errOut, err))
@@ -221,10 +226,14 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 		return fmt.Errorf("read back firmware db after enrollment: %w", err)
 	}
 	if !enrolled {
-		return errors.New("sbctl enroll-keys exited 0, but the Omarchy Root CA was not found in firmware db on readback")
+		return errors.New("enrollment completed, but the Omarchy Root CA was not found in firmware db on readback")
 	}
 	postSetupMode, err := efivarBool(c, "SetupMode")
 	if err != nil {
+		if mode == keyWriteAudit && pkEnrolled(c) {
+			c.outln("Keys are enrolled. This firmware does not expose Setup Mode until Secure Boot is enabled.")
+			return nil
+		}
 		return fmt.Errorf("read back UEFI SetupMode after enrollment: %w", err)
 	}
 	if postSetupMode != 0 {
@@ -232,6 +241,212 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 			return errors.New("firmware is still in Setup Mode after sbctl enroll-keys; PK enrollment did not complete")
 		}
 		c.outln("Keys are enrolled. This firmware leaves Setup Mode at the next boot.")
+	}
+	return nil
+}
+
+// ensureSBCTLKeys creates the local sbctl hierarchy when any key is missing.
+func ensureSBCTLKeys(c *Config, keysDir string) error {
+	need := false
+	for _, key := range []string{"PK", "KEK", "db"} {
+		if _, err := os.Stat(filepath.Join(keysDir, key, key+".key")); err != nil {
+			need = true
+			break
+		}
+	}
+	if !need {
+		c.outf("Keeping existing sbctl keys in %s.\n", keysDir)
+		return nil
+	}
+	if _, errOut, err := c.RunCmd("sbctl", "create-keys"); err != nil {
+		return fmt.Errorf("sbctl create-keys failed: %s", formatCmdErr(errOut, err))
+	}
+	return nil
+}
+
+// enrollCAInAuditMode enrolls exported authenticated updates when the firmware
+// permits policy writes but omits SetupMode, which sbctl requires. db is
+// verified before KEK and PK are written, so a bad export cannot take the
+// platform out of Audit Mode with an untrusted db.
+func enrollCAInAuditMode(c *Config, caDER []byte) error {
+	dir, err := os.MkdirTemp("", "omarchy-secure-boot-keys-*")
+	if err != nil {
+		return fmt.Errorf("create key export directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	args, err := sbctlEnrollArgs(c, keyWriteAudit)
+	if err != nil {
+		return err
+	}
+	// sbctl 0.18 signs the exported db update with the db key instead of KEK
+	// (fixed after 0.18 by commit 37cc4fb4). Audit Mode accepts unauthenticated
+	// policy writes, so the update is still accepted; that is why this path
+	// exists instead of sbctl enroll-keys directly.
+	if _, errOut, err := c.RunCmdInDir(dir, "sbctl", args...); err != nil {
+		return fmt.Errorf("sbctl enroll-keys --export failed (%s)", formatCmdErr(errOut, err))
+	}
+
+	data, err := readSystemFile(filepath.Join(dir, "db.auth"))
+	if err != nil {
+		return fmt.Errorf("read exported db update: %w", err)
+	}
+	if err := writeEFIAuth(c, "db", efiSecDBGUID, data); err != nil {
+		return fmt.Errorf("write db to firmware: %w. If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", err)
+	}
+	enrolled, err := caInDB(c, caDER)
+	if err != nil {
+		return fmt.Errorf("inspect firmware db after Audit Mode write: %w", err)
+	}
+	if !enrolled {
+		return errors.New("exported db update does not contain the Omarchy Root CA; stopped before enrolling KEK and PK")
+	}
+
+	for _, v := range []struct{ name, guid string }{
+		{"KEK", efiGlobalGUID},
+		{"PK", efiGlobalGUID},
+	} {
+		data, readErr := readSystemFile(filepath.Join(dir, v.name+".auth"))
+		if readErr != nil {
+			return fmt.Errorf("read exported %s update: %w", v.name, readErr)
+		}
+		if writeErr := writeEFIAuth(c, v.name, v.guid, data); writeErr != nil {
+			return fmt.Errorf("write %s to firmware: %w. If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", v.name, writeErr)
+		}
+	}
+	return nil
+}
+
+// sbctlEnrollArgs builds the enroll-keys arguments shared by Setup and Audit
+// Mode. --ignore-immutable is only meaningful for the real enrollment; sbctl
+// skips its immutable check when exporting.
+func sbctlEnrollArgs(c *Config, mode keyWriteMode) ([]string, error) {
+	args := []string{"enroll-keys"}
+	if mode == keyWriteAudit {
+		args = append(args, "--export", "auth")
+	}
+	args = append(args, "--microsoft", "--custom")
+	if mode != keyWriteAudit {
+		args = append(args, "--ignore-immutable")
+	}
+	// Skip --firmware-builtin on ASUS/Gigabyte: some boards write duplicate
+	// builtin-db entries into Vendor Keys and reject boot with a Secure Boot
+	// Violation before systemd-boot loads.
+	if !isASUSOrGigabyte(c) {
+		hasDefaults, err := hasDefaultEFIVars(c)
+		if err != nil {
+			return nil, err
+		}
+		if hasDefaults {
+			args = append(args, "--firmware-builtin")
+		}
+	}
+	return args, nil
+}
+
+// removePendingRebootUnlessPKEnrolled clears the pending-reboot marker after a
+// failed enrollment unless a PK is present. A PK means the platform may have
+// left Setup/Audit Mode, so disable must keep refusing; an unreadable PK is
+// treated the same way (fail closed).
+func removePendingRebootUnlessPKEnrolled(c *Config) {
+	if present, err := pkPresent(c); err != nil || present {
+		return
+	}
+	_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
+}
+
+const (
+	efiVarAuthAttributes = 0x1 | 0x2 | 0x4 | 0x20 // NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS | TIME_BASED_AUTH
+	fsIOCGetFlags        = 0x80086601             // _IOR('f', 1, long) on 64-bit Linux (amd64/arm64)
+	fsIOCSetFlags        = 0x40086602             // _IOW('f', 2, long) on 64-bit Linux (amd64/arm64)
+	fsImmutableFL        = 0x10                   // FS_IMMUTABLE_FL
+)
+
+// clearEFIVarImmutable clears FS_IMMUTABLE_FL on an existing efivarfs variable
+// so a retry after a partial enrollment or PK-only key clear can overwrite db
+// or KEK without hitting EPERM. Non-efivarfs filesystems (such as tmpfs/ext4 in
+// unit tests) return ENOTTY/EOPNOTSUPP/EINVAL and are ignored.
+func efivarIoctl(fd, req uintptr, val *int32) syscall.Errno {
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(unsafe.Pointer(val))) //nolint:gosec // standard Linux FS_IOC_GETFLAGS/FS_IOC_SETFLAGS ioctl
+	return errno
+}
+
+func clearEFIVarImmutable(path string) (func(), error) {
+	return clearEFIVarImmutableWith(path, efivarIoctl)
+}
+
+func clearEFIVarImmutableWith(path string, ioctlFn func(fd, req uintptr, val *int32) syscall.Errno) (func(), error) {
+	f, err := os.Open(path) //nolint:gosec // path is an efivarfs entry under Config.EFIVarsDir
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return func() {}, nil
+		}
+		return nil, err
+	}
+	defer f.Close() //nolint:errcheck // read-only descriptor used only for ioctl
+
+	var flags int32
+	if errno := ioctlFn(f.Fd(), fsIOCGetFlags, &flags); errno != 0 {
+		if errors.Is(errno, syscall.ENOTTY) || errors.Is(errno, syscall.EOPNOTSUPP) || errors.Is(errno, syscall.EINVAL) {
+			return func() {}, nil
+		}
+		return nil, errno
+	}
+	if flags&fsImmutableFL == 0 {
+		return func() {}, nil
+	}
+
+	cleared := flags &^ fsImmutableFL
+	if errno := ioctlFn(f.Fd(), fsIOCSetFlags, &cleared); errno != 0 {
+		return nil, errno
+	}
+
+	restore := func() {
+		rf, rErr := os.Open(path) //nolint:gosec // path is an efivarfs entry under Config.EFIVarsDir
+		if rErr != nil {
+			return
+		}
+		defer rf.Close() //nolint:errcheck // best-effort restore of efivarfs immutable flag
+		restored := flags
+		_ = ioctlFn(rf.Fd(), fsIOCSetFlags, &restored)
+	}
+	return restore, nil
+}
+
+// writeEFIAuth writes a signed EFI update (EFI_VARIABLE_AUTHENTICATION_2) to
+// efivarfs in one write, prefixed by the variable attributes. Clears and
+// restores FS_IMMUTABLE_FL if the variable already exists (for example after a
+// partial prior enrollment or on firmware where only PK was cleared).
+func writeEFIAuth(c *Config, name, guid string, data []byte) (retErr error) {
+	if len(data) == 0 {
+		return errors.New("empty authenticated update")
+	}
+	path := filepath.Join(c.EFIVarsDir, name+"-"+guid)
+	restoreImmutable, err := clearEFIVarImmutable(path)
+	if err != nil {
+		return err
+	}
+	defer restoreImmutable()
+
+	buf := make([]byte, 4+len(data))
+	binary.LittleEndian.PutUint32(buf, efiVarAuthAttributes)
+	copy(buf[4:], data)
+	// No O_TRUNC: efivarfs replaces the whole variable on write.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o644) //nolint:gosec // efivarfs requires these bits
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
+	n, err := f.Write(buf)
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return fmt.Errorf("short write to %s: %d of %d bytes", path, n, len(buf))
 	}
 	return nil
 }
@@ -499,30 +714,30 @@ func checkSBCTLPostGuardWritable(c *Config) error {
 	return nil
 }
 
-func installSBCTLPostGuard(c *Config) error {
+func installSBCTLPostGuard(c *Config) (bool, error) {
 	if _, err := os.Stat(c.UsrSBCTLPost); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
+		return false, fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
 	}
 	if err := checkSBCTLPostGuardWritable(c); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.MkdirAll(c.InitcpioPostDir, 0o755); err != nil { //nolint:gosec // /etc/initcpio/post requires 0755
-		return fmt.Errorf("create %s: %w", c.InitcpioPostDir, err)
+		return false, fmt.Errorf("create %s: %w", c.InitcpioPostDir, err)
 	}
 
 	qCAPEM, err := shellQuote(c.CAPEM)
 	if err != nil {
-		return err
+		return false, err
 	}
 	qUsrPost, err := shellQuote(c.UsrSBCTLPost)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	script := fmt.Sprintf(`#!/usr/bin/bash
+	script := []byte(fmt.Sprintf(`#!/usr/bin/bash
 %s
 KERNEL_FILE="$1"
 UKI_FILE="$3"
@@ -539,38 +754,33 @@ fi
 if [[ -x %s ]]; then
   exec %s "$@"
 fi
-`, sbctlPostGuardMarker, qCAPEM, qCAPEM, qUsrPost, qUsrPost)
+`, sbctlPostGuardMarker, qCAPEM, qCAPEM, qUsrPost, qUsrPost))
 
 	guard := filepath.Join(c.InitcpioPostDir, "sbctl")
-	if err := atomicWriteFile(guard, []byte(script), 0o755); err != nil {
-		return fmt.Errorf("write %s: %w", guard, err)
+	if info, err := os.Lstat(guard); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o755 {
+		if existing, readErr := readSystemFile(guard); readErr == nil && bytes.Equal(existing, script) {
+			return false, nil
+		}
 	}
-	return syncDir(c.InitcpioPostDir)
+	if err := atomicWriteFile(guard, script, 0o755); err != nil {
+		return false, fmt.Errorf("write %s: %w", guard, err)
+	}
+	if err := syncDir(c.InitcpioPostDir); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func removeSBCTLPostGuard(c *Config) error {
+// isSBCTLPostGuarded reports whether the managed /etc/initcpio/post/sbctl hook
+// is present and executable.
+func isSBCTLPostGuarded(c *Config) bool {
 	guard := filepath.Join(c.InitcpioPostDir, "sbctl")
 	info, err := os.Lstat(guard)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("inspect %s: %w", guard, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return false
 	}
 	data, err := readSystemFile(guard)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", guard, err)
-	}
-	if !isManagedGuardContent(data) {
-		return nil
-	}
-	if err := os.Remove(guard); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s: %w", guard, err)
-	}
-	return nil
+	return err == nil && isManagedGuardContent(data)
 }
 
 func formatCmdErr(errOut []byte, err error) string {

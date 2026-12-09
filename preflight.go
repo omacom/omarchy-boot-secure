@@ -393,7 +393,11 @@ func checkPreflight(c *Config) ([]byte, error) {
 			if filepath.Base(vmlinuz) == "vmlinuz.efi.signed" {
 				pkgHint = "linux-omarchy-efi-signed"
 			}
-			problems = append(problems, fmt.Sprintf("Stored kernel image has an extra signature (likely re-signed by sbctl): %s. Untrack it from sbctl, reinstall %s, and run omarchy-boot-rebuild.", vmlinuz, pkgHint))
+			if _, err := os.Stat(c.UsrSBCTLPost); err == nil && checkSBCTLPostGuardWritable(c) == nil && !isSBCTLPostGuarded(c) {
+				problems = append(problems, fmt.Sprintf("Stored kernel image has an extra signature (likely re-signed by sbctl): %s. Run 'sudo omarchy-boot-secure guard-sbctl', untrack it from sbctl if tracked, reinstall %s, and run omarchy-boot-rebuild.", vmlinuz, pkgHint))
+			} else {
+				problems = append(problems, fmt.Sprintf("Stored kernel image has an extra signature (likely re-signed by sbctl): %s. Untrack it from sbctl, reinstall %s, and run omarchy-boot-rebuild.", vmlinuz, pkgHint))
+			}
 		case !ok:
 			if isAArch64Fallback {
 				missingPkgs = append(missingPkgs, "linux-omarchy-efi-signed")

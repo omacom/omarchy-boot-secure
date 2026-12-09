@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -114,30 +115,31 @@ func writeFile(t *testing.T, path string, data []byte, perm os.FileMode) {
 }
 
 type testHarness struct {
-	t               *testing.T
-	root            string
-	cfg             *Config
-	ca              testCert
-	stdout          *bytes.Buffer
-	stderr          *bytes.Buffer
-	cmdLog          []string
-	missingBin      map[string]bool
-	backend         string
-	t2Present       bool
-	dkmsOut         string
-	dkmsErr         error
-	pacmanOut       string
-	syncErrs        map[string]error
-	enrollErr       error
-	onEnroll        func()
-	enrollLeaveSM1  bool
-	enrollDeferSM   bool
-	removeFileErr   error
-	sbverifyListErr error
-	sbctlConfJSON   string
-	sbctlConfErr    error
-	bootPartOut     string
-	bootPartErr     error
+	t                *testing.T
+	root             string
+	cfg              *Config
+	ca               testCert
+	stdout           *bytes.Buffer
+	stderr           *bytes.Buffer
+	cmdLog           []string
+	missingBin       map[string]bool
+	backend          string
+	t2Present        bool
+	dkmsOut          string
+	dkmsErr          error
+	pacmanOut        string
+	syncErrs         map[string]error
+	enrollErr        error
+	onEnroll         func()
+	enrollLeaveSM1   bool
+	enrollDeferSM    bool
+	removeFileErr    error
+	sbverifyListErr  error
+	sbctlConfJSON    string
+	sbctlConfErr     error
+	bootPartOut      string
+	bootPartErr      error
+	auditExportBadDB bool
 }
 
 func newTestHarness(t *testing.T) *testHarness {
@@ -188,6 +190,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		Now:              func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) },
 		LookPath:         h.lookPath,
 		RunCmd:           h.runCmd,
+		RunCmdInDir:      h.runCmdInDir,
 	}
 	h.cfg = c
 
@@ -258,6 +261,26 @@ func (h *testHarness) mockSBCTLKeysDir() string {
 		return h.cfg.SBCTLKeysDir
 	}
 	return keysDir
+}
+
+func (h *testHarness) runCmdInDir(dir, name string, args ...string) ([]byte, []byte, error) {
+	h.cmdLog = append(h.cmdLog, "dir="+dir+" "+name+" "+strings.Join(args, " "))
+	if name == "sbctl" && len(args) > 0 && args[0] == "enroll-keys" && slices.Contains(args, "--export") {
+		staged, err := os.ReadFile(filepath.Join(h.mockSBCTLKeysDir(), "custom", "db", "omarchy-secure-boot-ca.der"))
+		if err != nil {
+			return nil, []byte("no staged ca"), err
+		}
+		esl := buildX509ESLVar(staged)[4:]
+		dbESL := esl
+		if h.auditExportBadDB {
+			dbESL = buildX509ESLVar(makeTestCert(h.t, "Other CA").der)[4:]
+		}
+		writeFile(h.t, filepath.Join(dir, "db.auth"), dbESL, 0o644)
+		writeFile(h.t, filepath.Join(dir, "KEK.auth"), esl, 0o644)
+		writeFile(h.t, filepath.Join(dir, "PK.auth"), esl, 0o644)
+		return nil, nil, nil
+	}
+	return h.runCmd(name, args...)
 }
 
 func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error) {
@@ -415,7 +438,7 @@ func TestVersionAndUsage(t *testing.T) {
 		t.Fatalf("unexpected version output: %q", h.stdout.String())
 	}
 
-	for _, args := range [][]string{nil, {"bogus"}, {"enable", "--bogus"}, {"disable", "--bogus"}, {"status", "extra"}, {"--check", "extra"}} {
+	for _, args := range [][]string{nil, {"bogus"}, {"enable", "--bogus"}, {"disable", "--bogus"}, {"guard-sbctl", "extra"}, {"status", "extra"}, {"--check", "extra"}} {
 		h.stderr.Reset()
 		if rc := run(args, h.cfg); rc != 2 {
 			t.Fatalf("args=%v rc=%d, want 2", args, rc)
@@ -714,7 +737,7 @@ func TestPreflightPackageHintBoundaries(t *testing.T) {
 }
 
 func TestRootRequirement(t *testing.T) {
-	for _, args := range [][]string{{"enable", "--yes"}, {"disable", "--yes"}} {
+	for _, args := range [][]string{{"enable", "--yes"}, {"disable", "--yes"}, {"guard-sbctl"}} {
 		h := newTestHarness(t)
 		h.cfg.Euid = func() int { return 1000 }
 		if rc := run(args, h.cfg); rc != 1 {
@@ -1087,7 +1110,7 @@ func TestSBCTLFilesJSONCleanup(t *testing.T) {
 }
 
 func TestManagedSBCTLPostGuard(t *testing.T) {
-	t.Run("install_execute_and_remove", func(t *testing.T) {
+	t.Run("install_execute_and_keep_on_disable", func(t *testing.T) {
 		h := newTestHarness(t)
 		delegateLog := filepath.Join(h.root, "delegated.log")
 		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\necho \"$1\" >> \""+delegateLog+"\"\n"), 0o755)
@@ -1157,12 +1180,18 @@ grep -q "SIGNED-BY-OMARCHY-CA" "$target"
 
 		// Simulate reboot (new boot_id) before normal disable.
 		writeFile(t, h.cfg.ProcBootID, []byte("22222222-2222-2222-2222-222222222222\n"), 0o644)
-		// Disable removes managed guard.
+		// Disable keeps the managed guard in place because local sbctl keys
+		// remain on disk; without it, the next mkinitcpio rebuild re-signs
+		// Omarchy kernels in place.
 		if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
 			t.Fatalf("disable failed: %s", h.stderr.String())
 		}
-		if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected managed guard removed on disable, err=%v", err)
+		kept, err := os.ReadFile(guard)
+		if err != nil {
+			t.Fatalf("expected managed guard preserved on disable, err=%v", err)
+		}
+		if !strings.Contains(string(kept), sbctlPostGuardMarker) {
+			t.Fatalf("preserved guard missing marker:\n%s", string(kept))
 		}
 	})
 
@@ -1250,7 +1279,7 @@ func TestStatusAll14Checks(t *testing.T) {
 		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
 		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
 		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\n"), 0o755)
-		if err := installSBCTLPostGuard(h.cfg); err != nil {
+		if _, err := installSBCTLPostGuard(h.cfg); err != nil {
 			t.Fatal(err)
 		}
 		return h
@@ -2072,6 +2101,404 @@ func TestSplitXBOOTLDRLayout(t *testing.T) {
 		}
 		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
 			t.Fatalf("expected --check failure when omarchy-boot-partitions is missing")
+		}
+	})
+}
+
+func enterAuditMode(t *testing.T, h *testHarness) {
+	t.Helper()
+	// Firmware that cannot reach Setup Mode: keys cleared, SetupMode absent.
+	for _, v := range []struct{ name, guid string }{
+		{"SetupMode", efiGlobalGUID},
+		{"PK", efiGlobalGUID},
+		{"KEK", efiGlobalGUID},
+		{"db", efiSecDBGUID},
+		{"dbx", efiSecDBGUID},
+	} {
+		_ = os.Remove(filepath.Join(h.cfg.EFIVarsDir, v.name+"-"+v.guid))
+	}
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "AuditMode", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 0)
+}
+
+func TestFirmwareKeyWriteMode(t *testing.T) {
+	h := newTestHarness(t)
+
+	if mode, err := firmwareKeyWriteMode(h.cfg); err != nil || mode != keyWriteSetup {
+		t.Fatalf("SetupMode=1: mode=%v err=%v, want keyWriteSetup", mode, err)
+	}
+
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	if mode, err := firmwareKeyWriteMode(h.cfg); err != nil || mode != keyWriteUser {
+		t.Fatalf("SetupMode=0: mode=%v err=%v, want keyWriteUser", mode, err)
+	}
+
+	enterAuditMode(t, h)
+	if mode, err := firmwareKeyWriteMode(h.cfg); err != nil || mode != keyWriteAudit {
+		t.Fatalf("Audit Mode: mode=%v err=%v, want keyWriteAudit", mode, err)
+	}
+
+	// A real Platform Key means the firmware is not writable without auth.
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(h.ca.der), 0o644)
+	if _, err := firmwareKeyWriteMode(h.cfg); err == nil {
+		t.Fatal("PK present: want error")
+	}
+
+	// Secure Boot on with no PK is not a safe Audit Mode fallback.
+	_ = os.Remove(filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID))
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	if _, err := firmwareKeyWriteMode(h.cfg); err == nil {
+		t.Fatal("SecureBoot=1: want error")
+	}
+
+	// Any PK stat error other than ENOENT is an unknown state, not "no PK".
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 0)
+	loop := filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID)
+	if err := os.Symlink(filepath.Base(loop), loop); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := firmwareKeyWriteMode(h.cfg); err == nil {
+		t.Fatal("PK stat error: want error")
+	}
+}
+
+func TestEnableInAuditMode(t *testing.T) {
+	h := newTestHarness(t)
+	enterAuditMode(t, h)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("enable rc=%d\nstdout:\n%s\nstderr:\n%s", rc, h.stdout.String(), h.stderr.String())
+	}
+	if got := stateGet(h.cfg, "secure_boot"); got != "enabled" {
+		t.Fatalf("secure_boot=%q, want enabled", got)
+	}
+	if !pkEnrolled(h.cfg) {
+		t.Fatal("PK was not enrolled")
+	}
+	kekRaw, err := readSystemFile(filepath.Join(h.cfg.EFIVarsDir, "KEK-"+efiGlobalGUID))
+	if err != nil {
+		t.Fatalf("read KEK: %v", err)
+	}
+	if certs, err := parseESLCerts(kekRaw); err != nil || len(certs) == 0 {
+		t.Fatalf("KEK was not enrolled as a certificate list: certs=%d err=%v", len(certs), err)
+	}
+	ca, _, err := verifyCA(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := caInDB(h.cfg, ca)
+	if err != nil || !ok {
+		t.Fatalf("CA not in db: ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); err != nil {
+		t.Fatalf("pending reboot marker missing: %v", err)
+	}
+}
+
+func TestEnableRepeatAfterAuditEnrollment(t *testing.T) {
+	h := newTestHarness(t)
+	enterAuditMode(t, h)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("first enable failed: %s", h.stderr.String())
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+
+	// Audit firmware still hides SetupMode and now has a PK. A repeat enable
+	// must finish the idempotent entries/guard without touching the keys.
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("repeat enable failed: %s", h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "already enrolled") {
+		t.Fatalf("repeat enable did not report the enrolled CA:\n%s", h.stdout.String())
+	}
+	if !pkEnrolled(h.cfg) {
+		t.Fatal("PK disappeared after repeat enable")
+	}
+}
+
+func TestWriteEFIAuthAttributes(t *testing.T) {
+	h := newTestHarness(t)
+	h.cfg.EFIVarsDir = t.TempDir()
+	payload := []byte{0xde, 0xad, 0xbe, 0xef}
+	if err := writeEFIAuth(h.cfg, "PK", efiGlobalGUID, payload); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readSystemFile(filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint32(raw[:4]); got != efiVarAuthAttributes {
+		t.Fatalf("attributes=0x%x, want 0x%x", got, efiVarAuthAttributes)
+	}
+	if !bytes.Equal(raw[4:], payload) {
+		t.Fatalf("payload=%x, want %x", raw[4:], payload)
+	}
+}
+
+func TestAuditFailureKeepsPendingRebootMarkerWhenPKPresent(t *testing.T) {
+	h := newTestHarness(t)
+	marker := filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")
+	_ = os.Remove(filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID))
+
+	writeFile(t, marker, []byte("boot-id\n"), 0o600)
+	removePendingRebootUnlessPKEnrolled(h.cfg)
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker must be removed when no PK was written, err=%v", err)
+	}
+
+	writeFile(t, marker, []byte("boot-id\n"), 0o600)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(h.ca.der), 0o644)
+	removePendingRebootUnlessPKEnrolled(h.cfg)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("marker must be kept when a PK was written, err=%v", err)
+	}
+}
+
+func TestAuditExportWithoutCAStopsBeforePK(t *testing.T) {
+	h := newTestHarness(t)
+	enterAuditMode(t, h)
+	h.auditExportBadDB = true
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatal("expected enable failure when the exported db lacks the Omarchy CA")
+	}
+	if present, err := pkPresent(h.cfg); err != nil || present {
+		t.Fatalf("PK must not be written before db is verified: present=%v err=%v", present, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pending reboot marker must be removed when no PK was written, err=%v", err)
+	}
+}
+
+func TestFirmwareKeyWriteModeExplicitAuditWithSetupModeZero(t *testing.T) {
+	h := newTestHarness(t)
+	h.cfg.EFIVarsDir = t.TempDir()
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "AuditMode", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 0)
+
+	mode, err := firmwareKeyWriteMode(h.cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mode != keyWriteAudit {
+		t.Fatalf("got mode %v, want keyWriteAudit", mode)
+	}
+
+	// With PK present, SetupMode=0 must stay User Mode even if AuditMode=1.
+	if err := os.WriteFile(filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), []byte{0x27, 0, 0, 0, 1}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mode, err = firmwareKeyWriteMode(h.cfg)
+	if err != nil {
+		t.Fatalf("unexpected error with PK: %v", err)
+	}
+	if mode != keyWriteUser {
+		t.Fatalf("got mode %v with PK present, want keyWriteUser", mode)
+	}
+}
+
+func TestWriteEFIAuthOverwritesExistingVariable(t *testing.T) {
+	h := newTestHarness(t)
+	h.cfg.EFIVarsDir = t.TempDir()
+	path := filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID)
+	if err := os.WriteFile(path, []byte{0x27, 0, 0, 0, 0xaa}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte{0xde, 0xad, 0xbe, 0xef}
+	if err := writeEFIAuth(h.cfg, "db", efiSecDBGUID, payload); err != nil {
+		t.Fatalf("writeEFIAuth on existing file failed: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back failed: %v", err)
+	}
+	want := append([]byte{0x27, 0, 0, 0}, payload...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %x, want %x", got, want)
+	}
+}
+
+func TestClearEFIVarImmutableWith(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db-"+efiSecDBGUID)
+	if err := os.WriteFile(path, []byte{0x27, 0, 0, 0, 1}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Immutable bit present: clears only FS_IMMUTABLE_FL and restores full original flags.
+	var calls []struct {
+		req uintptr
+		val int32
+	}
+	const initial int32 = fsImmutableFL | 0x80000
+	restore, err := clearEFIVarImmutableWith(path, func(_, req uintptr, val *int32) syscall.Errno {
+		if req == fsIOCGetFlags {
+			*val = initial
+			return 0
+		}
+		calls = append(calls, struct {
+			req uintptr
+			val int32
+		}{req, *val})
+		return 0
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(calls) != 1 || calls[0].req != fsIOCSetFlags || calls[0].val != 0x80000 {
+		t.Fatalf("unexpected clear ioctl calls: %+v", calls)
+	}
+	restore()
+	if len(calls) != 2 || calls[1].req != fsIOCSetFlags || calls[1].val != initial {
+		t.Fatalf("unexpected restore ioctl calls: %+v", calls)
+	}
+
+	// Non-efivarfs ENOTTY is ignored cleanly.
+	restore, err = clearEFIVarImmutableWith(path, func(_, _ uintptr, _ *int32) syscall.Errno {
+		return syscall.ENOTTY
+	})
+	if err != nil {
+		t.Fatalf("ENOTTY should be ignored, got: %v", err)
+	}
+	restore()
+
+	// Real ioctl failure (EPERM) fails closed.
+	_, err = clearEFIVarImmutableWith(path, func(_, _ uintptr, _ *int32) syscall.Errno {
+		return syscall.EPERM
+	})
+	if !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM, got: %v", err)
+	}
+}
+
+func TestGuardSBCTL(t *testing.T) {
+	t.Run("installs_and_is_idempotent", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("guard-sbctl failed: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		data, err := os.ReadFile(guard)
+		if err != nil {
+			t.Fatalf("guard missing after guard-sbctl: %v", err)
+		}
+		if !strings.Contains(string(data), sbctlPostGuardMarker) {
+			t.Fatalf("guard missing marker:\n%s", string(data))
+		}
+		if !strings.Contains(h.stdout.String(), "Installed") {
+			t.Fatalf("unexpected stdout: %q", h.stdout.String())
+		}
+
+		beforeInfo, err := os.Stat(guard)
+		if err != nil {
+			t.Fatalf("stat guard before repeat: %v", err)
+		}
+		h.stdout.Reset()
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("repeat guard-sbctl failed: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		if !strings.Contains(h.stdout.String(), "already guarded") {
+			t.Fatalf("expected idempotent message, got %q", h.stdout.String())
+		}
+		afterInfo, err := os.Stat(guard)
+		if err != nil {
+			t.Fatalf("stat guard after repeat: %v", err)
+		}
+		if !os.SameFile(beforeInfo, afterInfo) {
+			t.Fatalf("repeat guard-sbctl rewrote an already matching guard file")
+		}
+	})
+
+	t.Run("noop_when_usr_hook_missing", func(t *testing.T) {
+		h := newTestHarness(t)
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("guard-sbctl without usr hook failed: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		if !strings.Contains(h.stdout.String(), "not installed") {
+			t.Fatalf("unexpected stdout: %q", h.stdout.String())
+		}
+		if _, err := os.Stat(filepath.Join(h.cfg.InitcpioPostDir, "sbctl")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("must not create guard when usr hook missing, err=%v", err)
+		}
+	})
+
+	t.Run("refuses_custom_hook", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+		custom := "#!/usr/bin/bash\n# user custom hook\n"
+		writeFile(t, guard, []byte(custom), 0o755)
+
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc == 0 {
+			t.Fatalf("expected guard-sbctl refusal on custom hook")
+		}
+		if !strings.Contains(h.stderr.String(), "refusing to overwrite custom") {
+			t.Fatalf("unexpected stderr: %q", h.stderr.String())
+		}
+		if got, _ := os.ReadFile(guard); string(got) != custom {
+			t.Fatalf("custom hook was modified")
+		}
+		h.stdout.Reset()
+		_ = run([]string{"status"}, h.cfg)
+		if strings.Contains(h.stdout.String(), "guard-sbctl") {
+			t.Fatalf("status must not suggest guard-sbctl when custom hook exists:\n%s", h.stdout.String())
+		}
+		if !strings.Contains(h.stdout.String(), "refusing to overwrite custom") {
+			t.Fatalf("status should report custom hook:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("restores_non_executable_managed_guard", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+		writeFile(t, guard, []byte("#!/usr/bin/bash\n"+sbctlPostGuardMarker+"\n"), 0o644)
+
+		if rc := run([]string{"guard-sbctl"}, h.cfg); rc != 0 {
+			t.Fatalf("guard-sbctl failed on non-exec managed guard: rc=%d stderr=%s", rc, h.stderr.String())
+		}
+		info, err := os.Stat(guard)
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("expected executable 0755 guard, info=%v err=%v", info, err)
+		}
+	})
+}
+
+func TestPreflightExtraSignatureGuidesGuardSBCTL(t *testing.T) {
+	t.Run("unguarded_usr_hook_instructs_guard_sbctl_first", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure on extra signature")
+		}
+		stderr := h.stderr.String()
+		if !strings.Contains(stderr, "sudo omarchy-boot-secure guard-sbctl") {
+			t.Fatalf("expected guard-sbctl recovery hint when hook is unguarded, got:\n%s", stderr)
+		}
+	})
+
+	t.Run("already_guarded_omits_guard_sbctl_step", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		if _, err := installSBCTLPostGuard(h.cfg); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure on extra signature")
+		}
+		stderr := h.stderr.String()
+		if strings.Contains(stderr, "guard-sbctl") {
+			t.Fatalf("must not mention guard-sbctl when hook is already guarded, got:\n%s", stderr)
 		}
 	})
 }

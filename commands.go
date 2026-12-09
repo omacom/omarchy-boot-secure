@@ -88,38 +88,47 @@ func cmdEnable(c *Config, yes bool) error {
 		return err
 	}
 
-	setupMode, err := efivarBool(c, "SetupMode")
+	mode, err := firmwareKeyWriteMode(c)
 	if err != nil {
-		return fmt.Errorf("read UEFI SetupMode state: %w", err)
+		// Audit firmware can keep hiding SetupMode after a successful
+		// enrollment. If the CA and PK are already in place, a repeat enable
+		// only needs the idempotent signed entries and guard; take the User
+		// Mode path so enrollCA skips the keys and the Audit writer never
+		// replaces an existing PK.
+		if enrolled, caErr := caInDB(c, caDER); caErr == nil && enrolled && pkEnrolled(c) {
+			mode = keyWriteUser
+		} else {
+			return fmt.Errorf("read firmware key state: %w", err)
+		}
 	}
 
-	if setupMode == 1 {
-		// In Setup Mode firmware is not enforcing yet. Publish the signed
-		// loader and Type 1 entries FIRST so a power loss right after PK
+	if mode != keyWriteUser {
+		// In Setup or Audit Mode firmware is not enforcing yet. Publish the
+		// signed loader and Type 1 entries FIRST so a power loss right after PK
 		// enrollment never leaves an unsigned default entry selected.
 		if err := untrackSBCTLPaths(c); err != nil {
 			return err
 		}
-		if err := installSBCTLPostGuard(c); err != nil {
+		if _, err := installSBCTLPostGuard(c); err != nil {
 			return err
 		}
 		if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-enable"); err != nil {
 			return fmt.Errorf("failed to publish Secure Boot entries (firmware keys were not modified): %s", formatCmdErr(errOut, err))
 		}
-		if err := enrollCA(c, caDER); err != nil {
+		if err := enrollCA(c, caDER, mode); err != nil {
 			return err
 		}
 	} else {
 		// In User Mode firmware may already be enforcing owner keys. Back up
 		// and enroll/append CA FIRST so a refused or failed enrollment never
 		// overwrites the active owner-signed ESP loader.
-		if err := enrollCA(c, caDER); err != nil {
+		if err := enrollCA(c, caDER, mode); err != nil {
 			return err
 		}
 		if err := untrackSBCTLPaths(c); err != nil {
 			return err
 		}
-		if err := installSBCTLPostGuard(c); err != nil {
+		if _, err := installSBCTLPostGuard(c); err != nil {
 			return err
 		}
 		if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-enable"); err != nil {
@@ -184,11 +193,44 @@ func cmdDisable(c *Config, yes, force bool) error {
 	if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-disable"); err != nil {
 		return fmt.Errorf("failed to restore standard boot entries: %s", formatCmdErr(errOut, err))
 	}
-	if err := removeSBCTLPostGuard(c); err != nil {
-		return err
-	}
+	// Keep the managed /etc/initcpio/post/sbctl guard in place: disable leaves
+	// local sbctl keys on disk, and the stock hook re-signs Omarchy kernels in
+	// place on the next mkinitcpio run even when files.json is empty. The guard
+	// skips only Omarchy-signed images and delegates everything else to sbctl.
 	_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
 	c.outln("Omarchy Secure Boot entries removed.")
+	return nil
+}
+
+func cmdGuardSBCTL(c *Config) error {
+	if err := requireRoot(c, "guard-sbctl"); err != nil {
+		return err
+	}
+	if _, err := os.Stat(c.UsrSBCTLPost); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.outln("sbctl mkinitcpio hook is not installed.")
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
+	}
+	if err := os.MkdirAll(c.StoreDir, 0o755); err != nil { //nolint:gosec // StoreDir is /var/lib/omarchy/boot
+		return fmt.Errorf("prepare boot store: %w", err)
+	}
+	unlock, err := acquireLock(filepath.Join(c.StoreDir, ".secure-boot.lock"))
+	if err != nil {
+		return fmt.Errorf("lock Secure Boot transition: %w", err)
+	}
+	defer unlock()
+
+	changed, err := installSBCTLPostGuard(c)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		c.outln("sbctl mkinitcpio hook is already guarded.")
+		return nil
+	}
+	c.outf("Installed %s to keep sbctl from re-signing Omarchy kernels.\n", filepath.Join(c.InitcpioPostDir, "sbctl"))
 	return nil
 }
 
@@ -403,15 +445,17 @@ func cmdStatus(c *Config) error {
 	// 2. firmware secure boot
 	sb, sbErr := efivarBool(c, "SecureBoot")
 	sm, smErr := efivarBool(c, "SetupMode")
-	if sbErr != nil {
-		sb = 0
+	sbText := "missing"
+	if sbErr == nil {
+		sbText = strconv.FormatUint(uint64(sb), 10)
 	}
-	if smErr != nil {
-		sm = 1
+	smText := "missing"
+	if smErr == nil {
+		smText = strconv.FormatUint(uint64(sm), 10)
 	}
 	check(sbErr == nil && smErr == nil && sb == 1 && sm == 0,
 		"firmware secure boot",
-		fmt.Sprintf("SecureBoot=%d SetupMode=%d", sb, sm))
+		fmt.Sprintf("SecureBoot=%s SetupMode=%s", sbText, smText))
 
 	// 3. omarchy CA in db
 	caDER, caHex, caErr := verifyCA(c)
@@ -589,17 +633,12 @@ func cmdStatus(c *Config) error {
 		}
 	} else {
 		guard := filepath.Join(c.InitcpioPostDir, "sbctl")
-		info, err := os.Lstat(guard)
-		guarded := false
-		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
-			if data, readErr := readSystemFile(guard); readErr == nil && isManagedGuardContent(data) {
-				guarded = true
-			}
-		}
-		if guarded {
+		if isSBCTLPostGuarded(c) {
 			check(true, "mkinitcpio sbctl hook", fmt.Sprintf("guarded (%s skips Omarchy-signed kernels)", guard))
+		} else if err := checkSBCTLPostGuardWritable(c); err != nil {
+			check(false, "mkinitcpio sbctl hook", err.Error())
 		} else {
-			check(false, "mkinitcpio sbctl hook", fmt.Sprintf("unguarded (%s would re-sign kernels on rebuild; run omarchy-boot-secure enable --yes)", c.UsrSBCTLPost))
+			check(false, "mkinitcpio sbctl hook", fmt.Sprintf("unguarded (%s would re-sign kernels on rebuild; run omarchy-boot-secure guard-sbctl)", c.UsrSBCTLPost))
 		}
 	}
 
