@@ -109,7 +109,7 @@ func cmdEnable(c *Config, yes bool) error {
 		if err := untrackSBCTLPaths(c); err != nil {
 			return err
 		}
-		if err := installSBCTLPostGuard(c); err != nil {
+		if _, err := installSBCTLPostGuard(c); err != nil {
 			return err
 		}
 		if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-enable"); err != nil {
@@ -128,7 +128,7 @@ func cmdEnable(c *Config, yes bool) error {
 		if err := untrackSBCTLPaths(c); err != nil {
 			return err
 		}
-		if err := installSBCTLPostGuard(c); err != nil {
+		if _, err := installSBCTLPostGuard(c); err != nil {
 			return err
 		}
 		if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-enable"); err != nil {
@@ -193,11 +193,44 @@ func cmdDisable(c *Config, yes, force bool) error {
 	if _, errOut, err := c.RunCmd("omarchy-boot-sync", "secure-disable"); err != nil {
 		return fmt.Errorf("failed to restore standard boot entries: %s", formatCmdErr(errOut, err))
 	}
-	if err := removeSBCTLPostGuard(c); err != nil {
-		return err
-	}
+	// Keep the managed /etc/initcpio/post/sbctl guard in place: disable leaves
+	// local sbctl keys on disk, and the stock hook re-signs Omarchy kernels in
+	// place on the next mkinitcpio run even when files.json is empty. The guard
+	// skips only Omarchy-signed images and delegates everything else to sbctl.
 	_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
 	c.outln("Omarchy Secure Boot entries removed.")
+	return nil
+}
+
+func cmdGuardSBCTL(c *Config) error {
+	if err := requireRoot(c, "guard-sbctl"); err != nil {
+		return err
+	}
+	if _, err := os.Stat(c.UsrSBCTLPost); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.outln("sbctl mkinitcpio hook is not installed.")
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
+	}
+	if err := os.MkdirAll(c.StoreDir, 0o755); err != nil { //nolint:gosec // StoreDir is /var/lib/omarchy/boot
+		return fmt.Errorf("prepare boot store: %w", err)
+	}
+	unlock, err := acquireLock(filepath.Join(c.StoreDir, ".secure-boot.lock"))
+	if err != nil {
+		return fmt.Errorf("lock Secure Boot transition: %w", err)
+	}
+	defer unlock()
+
+	changed, err := installSBCTLPostGuard(c)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		c.outln("sbctl mkinitcpio hook is already guarded.")
+		return nil
+	}
+	c.outf("Installed %s to keep sbctl from re-signing Omarchy kernels.\n", filepath.Join(c.InitcpioPostDir, "sbctl"))
 	return nil
 }
 
@@ -600,17 +633,12 @@ func cmdStatus(c *Config) error {
 		}
 	} else {
 		guard := filepath.Join(c.InitcpioPostDir, "sbctl")
-		info, err := os.Lstat(guard)
-		guarded := false
-		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
-			if data, readErr := readSystemFile(guard); readErr == nil && isManagedGuardContent(data) {
-				guarded = true
-			}
-		}
-		if guarded {
+		if isSBCTLPostGuarded(c) {
 			check(true, "mkinitcpio sbctl hook", fmt.Sprintf("guarded (%s skips Omarchy-signed kernels)", guard))
+		} else if err := checkSBCTLPostGuardWritable(c); err != nil {
+			check(false, "mkinitcpio sbctl hook", err.Error())
 		} else {
-			check(false, "mkinitcpio sbctl hook", fmt.Sprintf("unguarded (%s would re-sign kernels on rebuild; run omarchy-boot-secure enable --yes)", c.UsrSBCTLPost))
+			check(false, "mkinitcpio sbctl hook", fmt.Sprintf("unguarded (%s would re-sign kernels on rebuild; run omarchy-boot-secure guard-sbctl)", c.UsrSBCTLPost))
 		}
 	}
 
