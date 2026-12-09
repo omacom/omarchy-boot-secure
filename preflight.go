@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -136,12 +137,12 @@ func iortHasSMMU(raw []byte) bool {
 	return foundSMMU
 }
 
-func hasIOMMUHW(c *Config) bool {
+func hasIOMMUHW(c *Config) (bool, error) {
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
 	if entries, err := os.ReadDir(groupsDir); err == nil {
 		for _, e := range entries {
 			if e.IsDir() {
-				return true
+				return true, nil
 			}
 		}
 	}
@@ -149,15 +150,20 @@ func hasIOMMUHW(c *Config) bool {
 	case ArchX86_64:
 		for _, table := range []string{"DMAR", "IVRS"} {
 			if _, err := os.Stat(filepath.Join(c.SysDir, "firmware", "acpi", "tables", table)); err == nil {
-				return true
+				return true, nil
 			}
 		}
 	case ArchAArch64:
-		if raw, err := readSystemFile(filepath.Join(c.SysDir, "firmware", "acpi", "tables", "IORT")); err == nil && iortHasSMMU(raw) {
-			return true
+		iortPath := filepath.Join(c.SysDir, "firmware", "acpi", "tables", "IORT")
+		raw, err := readSystemFile(iortPath)
+		if err == nil {
+			return iortHasSMMU(raw), nil
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return false, fmt.Errorf("cannot read %s to verify ARM SMMU; run as root", iortPath)
 		}
 	}
-	return false
+	return false, nil
 }
 
 func dmiContains(c *Config, file, substr string) bool {
@@ -216,20 +222,25 @@ func detectDKMS(c *Config) ([]string, error) {
 		}
 	}
 
-	if entries, err := os.ReadDir(c.DKMSDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
+	entries, err := os.ReadDir(c.DKMSDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("could not inspect %s: %w", c.DKMSDir, err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		modDir := filepath.Join(c.DKMSDir, e.Name())
+		subEntries, err := os.ReadDir(modDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			modDir := filepath.Join(c.DKMSDir, e.Name())
-			subEntries, err := os.ReadDir(modDir)
-			if err != nil {
-				continue
-			}
-			for _, sub := range subEntries {
-				if sub.IsDir() && !strings.HasPrefix(sub.Name(), "kernel-") && sub.Name() != "original_module" {
-					seen[e.Name()+"/"+sub.Name()] = struct{}{}
-				}
+			return nil, fmt.Errorf("could not inspect %s: %w", modDir, err)
+		}
+		for _, sub := range subEntries {
+			if sub.IsDir() && !strings.HasPrefix(sub.Name(), "kernel-") && sub.Name() != "original_module" {
+				seen[e.Name()+"/"+sub.Name()] = struct{}{}
 			}
 		}
 	}
@@ -303,7 +314,7 @@ func hasEFIMicrosoft(esp string) bool {
 	return hasEFISubpath(esp, true, "EFI", "Microsoft")
 }
 
-func checkPreflight(c *Config) ([]byte, error) {
+func hardwareProblems(c *Config) []string {
 	var problems []string
 
 	if _, ok := efiArchSuffix(c.Arch); !ok {
@@ -312,23 +323,6 @@ func checkPreflight(c *Config) ([]byte, error) {
 
 	if info, err := os.Stat(filepath.Join(c.SysDir, "firmware", "efi")); err != nil || !info.IsDir() {
 		problems = append(problems, "This machine booted in BIOS mode; UEFI firmware is required.")
-	}
-
-	backendOut, _, backendErr := c.RunCmd("omarchy-boot-backend")
-	backend := strings.TrimSpace(string(backendOut))
-	if backendErr != nil || backend != "systemd-boot" {
-		problems = append(problems, "This machine does not boot systemd-boot. Setup > Security > Secure Boot in the Omarchy menu switches it first.")
-	} else if phase := stateGet(c, "phase"); phase != "active" {
-		problems = append(problems, fmt.Sprintf("The switch to systemd-boot is not finished yet (phase=%s).", phase))
-	}
-
-	if _, _, partErr := c.bootPartitions(); partErr != nil {
-		problems = append(problems, partErr.Error())
-	}
-
-	journal := filepath.Join(c.StoreDir, "restore", "journal")
-	if state := kvGet(journal, "STATE"); slices.Contains([]string{"pending", "swapping", "swapped"}, state) {
-		problems = append(problems, "A snapshot restore is pending; finish or cancel it before enabling Secure Boot.")
 	}
 
 	if isAppleMac(c) {
@@ -349,8 +343,57 @@ func checkPreflight(c *Config) ([]byte, error) {
 		problems = append(problems, "TPM 2.0 device has no active SHA-256 PCR bank (/sys/class/tpm/tpm0/pcr-sha256 missing).")
 	}
 
-	if !hasIOMMUHW(c) {
+	if ok, err := hasIOMMUHW(c); err != nil {
+		problems = append(problems, err.Error()+".")
+	} else if !ok {
 		problems = append(problems, "Hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMU) is not enabled in firmware.")
+	}
+
+	if dkmsItems, err := detectDKMS(c); err != nil {
+		problems = append(problems, err.Error())
+	} else if len(dkmsItems) > 0 {
+		problems = append(problems, fmt.Sprintf("Active DKMS modules (%s) cannot load under lockdown=integrity.", strings.Join(dkmsItems, ",")))
+	}
+
+	return problems
+}
+
+func reportPreflightProblems(c *Config, problems, missingPkgs []string) error {
+	c.errln("Omarchy Secure Boot cannot be enabled on this machine:")
+	for _, p := range problems {
+		c.errf("  - %s\n", p)
+	}
+	if len(missingPkgs) > 0 {
+		c.errf("Install or reinstall missing packages with: sudo pacman -S %s\n", strings.Join(missingPkgs, " "))
+	}
+	return &exitError{code: 1}
+}
+
+func checkHardware(c *Config) error {
+	if problems := hardwareProblems(c); len(problems) > 0 {
+		return reportPreflightProblems(c, problems, nil)
+	}
+	return nil
+}
+
+func checkPreflight(c *Config) ([]byte, error) {
+	problems := hardwareProblems(c)
+
+	backendOut, _, backendErr := c.RunCmd("omarchy-boot-backend")
+	backend := strings.TrimSpace(string(backendOut))
+	if backendErr != nil || backend != "systemd-boot" {
+		problems = append(problems, "This machine does not boot systemd-boot. Setup > Security > Secure Boot in the Omarchy menu switches it first.")
+	} else if phase := stateGet(c, "phase"); phase != "active" {
+		problems = append(problems, fmt.Sprintf("The switch to systemd-boot is not finished yet (phase=%s).", phase))
+	}
+
+	if _, _, partErr := c.bootPartitions(); partErr != nil {
+		problems = append(problems, partErr.Error())
+	}
+
+	journal := filepath.Join(c.StoreDir, "restore", "journal")
+	if state := kvGet(journal, "STATE"); slices.Contains([]string{"pending", "swapping", "swapped"}, state) {
+		problems = append(problems, "A snapshot restore is pending; finish or cancel it before enabling Secure Boot.")
 	}
 
 	hasSBVerify := true
@@ -421,25 +464,12 @@ func checkPreflight(c *Config) ([]byte, error) {
 		}
 	}
 
-	if dkmsItems, err := detectDKMS(c); err != nil {
-		problems = append(problems, err.Error())
-	} else if len(dkmsItems) > 0 {
-		problems = append(problems, fmt.Sprintf("Active DKMS modules (%s) cannot load under lockdown=integrity.", strings.Join(dkmsItems, ",")))
-	}
-
 	if err := checkSBCTLPostGuardWritable(c); err != nil {
 		problems = append(problems, err.Error()+".")
 	}
 
 	if len(problems) > 0 {
-		c.errln("Omarchy Secure Boot cannot be enabled on this machine:")
-		for _, p := range problems {
-			c.errf("  - %s\n", p)
-		}
-		if len(missingPkgs) > 0 {
-			c.errf("Install or reinstall missing packages with: sudo pacman -S %s\n", strings.Join(missingPkgs, " "))
-		}
-		return nil, &exitError{code: 1}
+		return nil, reportPreflightProblems(c, problems, missingPkgs)
 	}
 	return caDER, nil
 }
