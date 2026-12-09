@@ -358,7 +358,7 @@ func confirmPrompt(c *Config, prompt string) (bool, error) {
 }
 
 func usageText() string {
-	return "Usage: omarchy-boot-secure --check | enable [--yes] | disable [--yes] [--force] | guard-sbctl | status | --version\n"
+	return "Usage: omarchy-boot-secure --check | --check-hardware | enable [--yes] | disable [--yes] [--force] | guard-sbctl | status | --version\n"
 }
 
 func run(args []string, c *Config) int {
@@ -382,6 +382,12 @@ func run(args []string, c *Config) int {
 			return 2
 		}
 		_, err = checkPreflight(c)
+	case "--check-hardware":
+		if len(args) != 1 {
+			c.errf("%s", usageText())
+			return 2
+		}
+		err = checkHardware(c)
 	case "enable":
 		yes := false
 		for _, arg := range args[1:] {

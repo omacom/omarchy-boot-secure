@@ -438,7 +438,7 @@ func TestVersionAndUsage(t *testing.T) {
 		t.Fatalf("unexpected version output: %q", h.stdout.String())
 	}
 
-	for _, args := range [][]string{nil, {"bogus"}, {"enable", "--bogus"}, {"disable", "--bogus"}, {"guard-sbctl", "extra"}, {"status", "extra"}, {"--check", "extra"}} {
+	for _, args := range [][]string{nil, {"bogus"}, {"enable", "--bogus"}, {"disable", "--bogus"}, {"guard-sbctl", "extra"}, {"status", "extra"}, {"--check", "extra"}, {"--check-hardware", "extra"}} {
 		h.stderr.Reset()
 		if rc := run(args, h.cfg); rc != 2 {
 			t.Fatalf("args=%v rc=%d, want 2", args, rc)
@@ -2501,4 +2501,161 @@ func TestPreflightExtraSignatureGuidesGuardSBCTL(t *testing.T) {
 			t.Fatalf("must not mention guard-sbctl when hook is already guarded, got:\n%s", stderr)
 		}
 	})
+}
+
+func TestCheckHardware(t *testing.T) {
+	t.Run("limine_non_root_passes_without_systemd_boot_artifacts", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.Euid = func() int { return 1000 }
+		h.backend = "limine"
+		if err := os.RemoveAll(h.cfg.StoreDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(h.cfg.SignedLoader); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(h.cfg.CADER); err != nil {
+			t.Fatal(err)
+		}
+		for _, bin := range []string{"sbctl", "sbverify", "efibootmgr", "omarchy-boot-sync", "omarchy-boot-partitions"} {
+			h.missingBin[bin] = true
+		}
+
+		if rc := run([]string{"--check-hardware"}, h.cfg); rc != 0 {
+			t.Fatalf("--check-hardware failed on eligible Limine machine (rc=%d): %s", rc, h.stderr.String())
+		}
+		if h.stdout.Len() != 0 || h.stderr.Len() != 0 {
+			t.Fatalf("expected silent pass, stdout=%q stderr=%q", h.stdout.String(), h.stderr.String())
+		}
+	})
+
+	t.Run("x86_acpi_dmar_and_ivrs_pass_without_iommu_groups", func(t *testing.T) {
+		for _, table := range []string{"DMAR", "IVRS"} {
+			t.Run(table, func(t *testing.T) {
+				h := newTestHarness(t)
+				h.cfg.Euid = func() int { return 1000 }
+				h.backend = "limine"
+				if err := os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")); err != nil {
+					t.Fatal(err)
+				}
+				tablePath := filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", table)
+				writeFile(t, tablePath, []byte{}, 0o000)
+				t.Cleanup(func() { _ = os.Chmod(tablePath, 0o644) })
+				if rc := run([]string{"--check-hardware"}, h.cfg); rc != 0 {
+					t.Fatalf("--check-hardware failed with ACPI %s (rc=%d): %s", table, rc, h.stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("aarch64_acpi_iort", func(t *testing.T) {
+		iortWith := func(nodeType byte) []byte {
+			buf := make([]byte, iortHeaderSize+iortNodeHdrSize)
+			copy(buf[0:4], "IORT")
+			binary.LittleEndian.PutUint32(buf[4:8], uint32(len(buf)))
+			binary.LittleEndian.PutUint32(buf[36:40], 1)
+			binary.LittleEndian.PutUint32(buf[40:44], iortHeaderSize)
+			buf[iortHeaderSize] = nodeType
+			binary.LittleEndian.PutUint16(buf[iortHeaderSize+1:iortHeaderSize+3], iortNodeHdrSize)
+			return buf
+		}
+
+		t.Run("smmu_passes", func(t *testing.T) {
+			h := newTestHarness(t)
+			h.cfg.Arch = ArchAArch64
+			h.backend = "limine"
+			if err := os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT"), iortWith(iortNodeSMMUV3), 0o644)
+			if rc := run([]string{"--check-hardware"}, h.cfg); rc != 0 {
+				t.Fatalf("--check-hardware failed with valid IORT SMMUv3 (rc=%d): %s", rc, h.stderr.String())
+			}
+		})
+
+		t.Run("unreadable_iort_reports_permission_error", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root bypasses 0000 file permissions")
+			}
+			h := newTestHarness(t)
+			h.cfg.Arch = ArchAArch64
+			h.cfg.Euid = func() int { return 1000 }
+			h.backend = "limine"
+			if err := os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")); err != nil {
+				t.Fatal(err)
+			}
+			iortPath := filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT")
+			writeFile(t, iortPath, iortWith(iortNodeSMMUV3), 0o000)
+			t.Cleanup(func() { _ = os.Chmod(iortPath, 0o644) })
+
+			if rc := run([]string{"--check-hardware"}, h.cfg); rc != 1 {
+				t.Fatalf("expected rc=1 for unreadable IORT, got %d", rc)
+			}
+			got := h.stderr.String()
+			if !strings.Contains(got, "run as root") {
+				t.Fatalf("expected root permission hint for unreadable IORT, got %q", got)
+			}
+			if strings.Contains(got, "not enabled in firmware") {
+				t.Fatalf("unreadable IORT must not falsely claim IOMMU is disabled in firmware: %q", got)
+			}
+		})
+	})
+
+	t.Run("unreadable_dkms_dir_fails_closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0000 directory permissions")
+		}
+		h := newTestHarness(t)
+		h.cfg.Euid = func() int { return 1000 }
+		h.backend = "limine"
+		modDir := filepath.Join(h.cfg.DKMSDir, "custom-mod")
+		if err := os.MkdirAll(filepath.Join(modDir, "1.0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(modDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(modDir, 0o755) })
+
+		if rc := run([]string{"--check-hardware"}, h.cfg); rc != 1 {
+			t.Fatalf("expected rc=1 for unreadable DKMS subdir, got %d", rc)
+		}
+		if !strings.Contains(h.stderr.String(), "could not inspect "+modDir) {
+			t.Fatalf("expected DKMS dir inspection error, got %q", h.stderr.String())
+		}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*testHarness)
+		want   string
+	}{
+		{"bios_mode", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "firmware", "efi")) }, "BIOS mode"},
+		{"apple_mac", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Apple Inc.\n"), 0o644)
+		}, "Intel and T2 Macs"},
+		{"no_tpm", func(h *testHarness) { _ = os.Remove(filepath.Join(h.cfg.DevDir, "tpmrm0")) }, "No TPM 2.0"},
+		{"no_iommu", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")) }, "IOMMU"},
+		{"dkms_status_module", func(h *testHarness) {
+			h.dkmsOut = "custom-mod/1.0, 7.3.6-6-omarchy, x86_64: built\n"
+		}, "custom-mod/1.0"},
+		{"dkms_status_error", func(h *testHarness) {
+			h.dkmsErr = errors.New("dkms broken")
+		}, "could not inspect DKMS status"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHarness(t)
+			h.cfg.Euid = func() int { return 1000 }
+			h.backend = "limine"
+			tc.mutate(h)
+			if rc := run([]string{"--check-hardware"}, h.cfg); rc != 1 {
+				t.Fatalf("expected --check-hardware rc=1 for %s, got %d (stderr=%q)", tc.name, rc, h.stderr.String())
+			}
+			if !strings.Contains(h.stderr.String(), tc.want) {
+				t.Fatalf("stderr %q does not contain %q", h.stderr.String(), tc.want)
+			}
+		})
+	}
 }
