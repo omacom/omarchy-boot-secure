@@ -195,7 +195,79 @@ func isAppleMac(c *Config) bool {
 	return false
 }
 
-func detectDKMS(c *Config) ([]string, error) {
+type dkmsSwap struct {
+	install   []string
+	remove    bool
+	onAArch64 bool
+}
+
+// dkmsPrebuiltSwaps maps *-dkms packages to the signed prebuilt packages built
+// for linux-omarchy in omacom/omarchy-pkgs. Entries with remove=true do not
+// declare conflicts=(<dkms-pkg>), so the DKMS package must be removed after
+// installing the prebuilt module.
+var dkmsPrebuiltSwaps = map[string]dkmsSwap{
+	"nvidia-open-dkms":        {install: []string{"linux-omarchy-nvidia-open"}, onAArch64: true},
+	"nvidia-580xx-dkms":       {install: []string{"linux-omarchy-nvidia-580xx"}},
+	"intel-ipu7-drivers-dkms": {install: []string{"linux-omarchy-ipu7"}, remove: true},
+	"v4l2loopback-dkms":       {install: []string{"linux-omarchy-v4l2loopback"}, remove: true, onAArch64: true},
+	"openrazer-driver-dkms":   {install: []string{"linux-omarchy-openrazer", "openrazer-driver"}},
+	"xpadneo-dkms":            {install: []string{"linux-omarchy-xpadneo", "xpadneo"}, onAArch64: true},
+}
+
+func soleLinuxOmarchyKernel(c *Config) bool {
+	entries, err := os.ReadDir(c.ModulesDir)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, e := range entries {
+		modDir := filepath.Join(c.ModulesDir, e.Name())
+		info, err := os.Stat(modDir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		pkgbase := readTrimmed(filepath.Join(modDir, "pkgbase"))
+		if pkgbase == "" {
+			if _, err := os.Stat(filepath.Join(modDir, "modules.builtin")); err == nil {
+				return false
+			}
+			continue
+		}
+		if pkgbase != "linux-omarchy" {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func dkmsSwapHint(c *Config, dkmsPkgs []string) string {
+	var from, install, remove []string
+	for _, pkg := range dkmsPkgs {
+		swap, ok := dkmsPrebuiltSwaps[pkg]
+		if !ok {
+			continue
+		}
+		if c.Arch != ArchX86_64 && (c.Arch != ArchAArch64 || !swap.onAArch64) {
+			continue
+		}
+		from = append(from, pkg)
+		install = append(install, swap.install...)
+		if swap.remove {
+			remove = append(remove, pkg)
+		}
+	}
+	if len(from) == 0 || !soleLinuxOmarchyKernel(c) {
+		return ""
+	}
+	cmd := "sudo pacman -S " + strings.Join(install, " ")
+	if len(remove) > 0 {
+		cmd += " && sudo pacman -Rns " + strings.Join(remove, " ")
+	}
+	return " Replace " + strings.Join(from, ", ") + " with: " + cmd
+}
+
+func detectDKMS(c *Config) ([]string, []string, error) {
 	seen := make(map[string]struct{})
 
 	if _, err := c.LookPath("dkms"); err == nil {
@@ -208,7 +280,7 @@ func detectDKMS(c *Config) ([]string, error) {
 			if detail == "" {
 				detail = err.Error()
 			}
-			return nil, fmt.Errorf("could not inspect DKMS status: %s", detail)
+			return nil, nil, fmt.Errorf("could not inspect DKMS status: %s", detail)
 		}
 		for line := range strings.SplitSeq(string(out), "\n") {
 			if !strings.Contains(line, "installed") && !strings.Contains(line, "built") {
@@ -224,7 +296,7 @@ func detectDKMS(c *Config) ([]string, error) {
 
 	entries, err := os.ReadDir(c.DKMSDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("could not inspect %s: %w", c.DKMSDir, err)
+		return nil, nil, fmt.Errorf("could not inspect %s: %w", c.DKMSDir, err)
 	}
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -236,7 +308,7 @@ func detectDKMS(c *Config) ([]string, error) {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return nil, fmt.Errorf("could not inspect %s: %w", modDir, err)
+			return nil, nil, fmt.Errorf("could not inspect %s: %w", modDir, err)
 		}
 		for _, sub := range subEntries {
 			if sub.IsDir() && !strings.HasPrefix(sub.Name(), "kernel-") && sub.Name() != "original_module" {
@@ -245,26 +317,30 @@ func detectDKMS(c *Config) ([]string, error) {
 		}
 	}
 
+	var dkmsPkgs []string
 	if _, err := c.LookPath("pacman"); err == nil {
 		if out, _, err := c.RunCmd("pacman", "-Qq"); err == nil {
 			for line := range strings.SplitSeq(string(out), "\n") {
 				pkg := strings.TrimSpace(line)
 				if strings.HasSuffix(pkg, "-dkms") {
 					seen[pkg] = struct{}{}
+					dkmsPkgs = append(dkmsPkgs, pkg)
 				}
 			}
 		}
 	}
 
 	if len(seen) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	res := make([]string, 0, len(seen))
 	for item := range seen {
 		res = append(res, item)
 	}
 	sort.Strings(res)
-	return res, nil
+	slices.Sort(dkmsPkgs)
+	dkmsPkgs = slices.Compact(dkmsPkgs)
+	return res, dkmsPkgs, nil
 }
 
 // hasEFISubpath walks parts case-insensitively under root so checks work on
@@ -349,10 +425,10 @@ func hardwareProblems(c *Config) []string {
 		problems = append(problems, "Hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMU) is not enabled in firmware.")
 	}
 
-	if dkmsItems, err := detectDKMS(c); err != nil {
+	if dkmsItems, dkmsPkgs, err := detectDKMS(c); err != nil {
 		problems = append(problems, err.Error())
 	} else if len(dkmsItems) > 0 {
-		problems = append(problems, fmt.Sprintf("Active DKMS modules (%s) cannot load under lockdown=integrity.", strings.Join(dkmsItems, ",")))
+		problems = append(problems, fmt.Sprintf("Active DKMS modules (%s) cannot load under lockdown=integrity.%s", strings.Join(dkmsItems, ","), dkmsSwapHint(c, dkmsPkgs)))
 	}
 
 	return problems
