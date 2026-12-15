@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [FuzzParseESLCerts]
+        target: [FuzzParseESLCerts, FuzzParseTPM2PCR7DBAuthorities]
     steps:
       - uses: actions/checkout@v7.0.1
         with:

@@ -231,6 +231,7 @@ func newTestHarness(t *testing.T) *testHarness {
 	writeFile(t, filepath.Join(c.SysDir, "class", "dmi", "id", "product_name"), []byte("XPS 16 9640\n"), 0o644)
 
 	// Kernel runtime state for status checks
+	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "tpm0", "binary_bios_measurements"), buildDBAuthorityEventLog(t, ca.der), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "lockdown"), []byte("none [integrity] confidentiality\n"), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "lsm"), []byte("landlock,lockdown,yama,integrity,bpf\n"), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "btf", "vmlinux"), []byte("btf-data"), 0o644)
@@ -1285,29 +1286,30 @@ func TestDisableSafetyGuards(t *testing.T) {
 	})
 }
 
-func TestStatusAll14Checks(t *testing.T) {
-	makePassingStatus := func(t *testing.T) *testHarness {
-		t.Helper()
-		h := newTestHarness(t)
-		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
-		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
-		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
-		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
-		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\n"), 0o755)
-		if _, err := installSBCTLPostGuard(h.cfg); err != nil {
-			t.Fatal(err)
-		}
-		return h
+func makePassingStatus(t *testing.T) *testHarness {
+	t.Helper()
+	h := newTestHarness(t)
+	writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+	writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\n"), 0o755)
+	if _, err := installSBCTLPostGuard(h.cfg); err != nil {
+		t.Fatal(err)
 	}
+	return h
+}
 
-	t.Run("all_14_pass", func(t *testing.T) {
+func TestStatusAll15Checks(t *testing.T) {
+
+	t.Run("all_15_pass", func(t *testing.T) {
 		h := makePassingStatus(t)
 		if rc := run([]string{"status"}, h.cfg); rc != 0 {
 			t.Fatalf("expected status 0, got %d:\n%s", rc, h.stdout.String())
 		}
 		lines := strings.Split(strings.TrimSpace(h.stdout.String()), "\n")
-		if len(lines) != 14 {
-			t.Fatalf("expected 14 status lines, got %d:\n%s", len(lines), h.stdout.String())
+		if len(lines) != 15 {
+			t.Fatalf("expected 15 status lines, got %d:\n%s", len(lines), h.stdout.String())
 		}
 		for _, line := range lines {
 			if !strings.HasPrefix(line, "PASS  ") {
@@ -1858,7 +1860,7 @@ func TestAArch64Support(t *testing.T) {
 		}
 	})
 
-	t.Run("status_all_14_pass_on_aarch64", func(t *testing.T) {
+	t.Run("status_all_15_pass_on_aarch64", func(t *testing.T) {
 		h := newAArch64Harness(t, ArchAArch64)
 		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
 		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
@@ -1872,8 +1874,8 @@ func TestAArch64Support(t *testing.T) {
 			t.Fatalf("status output missing systemd-bootaa64.efi:\n%s", out)
 		}
 		lines := strings.Split(strings.TrimSpace(out), "\n")
-		if len(lines) != 14 {
-			t.Fatalf("expected 14 status lines, got %d:\n%s", len(lines), out)
+		if len(lines) != 15 {
+			t.Fatalf("expected 15 status lines, got %d:\n%s", len(lines), out)
 		}
 		for _, line := range lines {
 			if !strings.HasPrefix(line, "PASS  ") {
@@ -2037,7 +2039,7 @@ func TestSplitXBOOTLDRLayout(t *testing.T) {
 		return h, esp, boot
 	}
 
-	t.Run("status_all_14_pass_on_split_layout", func(t *testing.T) {
+	t.Run("status_all_15_pass_on_split_layout", func(t *testing.T) {
 		h, esp, boot := newSplitHarness(t)
 		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
 		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)

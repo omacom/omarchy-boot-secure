@@ -488,7 +488,15 @@ func cmdStatus(c *Config) error {
 	}
 	check(tpmDevErr == nil && tpmVer == "2" && tpmBank != "", "TPM 2.0", tpmDetail)
 
-	// 5. IOMMU
+	// 5. PCR 7 authority
+	if caErr != nil {
+		check(false, "PCR 7 authority", caErr.Error())
+	} else {
+		pcr7OK, pcr7Detail := checkPCR7Authority(c, caDER)
+		check(pcr7OK, "PCR 7 authority", pcr7Detail)
+	}
+
+	// 6. IOMMU
 	cmdlineTokens := splitKernelCmdline(readTrimmed(c.ProcCmdline))
 	iommuCnt, dmaCnt, identityCnt, otherCnt := 0, 0, 0, 0
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
@@ -518,7 +526,7 @@ func cmdStatus(c *Config) error {
 	}
 	check(iommuCnt > 0 && dmaCnt > 0 && otherCnt == 0 && ptOff, "IOMMU", iommuDetail)
 
-	// 6. lockdown
+	// 7. lockdown
 	lockdownVal := readTrimmed(filepath.Join(c.SysDir, "kernel", "security", "lockdown"))
 	lockdownOK := false
 	lockdownMode := "off"
@@ -532,7 +540,7 @@ func cmdStatus(c *Config) error {
 	}
 	check(lockdownOK, "lockdown", lockdownMode)
 
-	// 7. kexec disabled
+	// 8. kexec disabled
 	kexecVal := readTrimmed(c.ProcKexec)
 	if kexecVal == "" {
 		kexecVal = "0"
@@ -544,7 +552,7 @@ func cmdStatus(c *Config) error {
 	}
 	check(kexecVal == "1" && kexecCmdline, "kexec disabled", kexecDetail)
 
-	// 8. BPF LSM + BTF
+	// 9. BPF LSM + BTF
 	lsmVal := readTrimmed(filepath.Join(c.SysDir, "kernel", "security", "lsm"))
 	if lsmVal == "" {
 		lsmVal = "none"
@@ -552,7 +560,7 @@ func cmdStatus(c *Config) error {
 	hasBPF := slices.Contains(strings.Split(lsmVal, ","), "bpf")
 	check(hasBPF && nonEmptyFile(filepath.Join(c.SysDir, "kernel", "btf", "vmlinux")), "BPF LSM + BTF", lsmVal)
 
-	// 9. running kernel (on-disk image matching uname -r)
+	// 10. running kernel (on-disk image matching uname -r)
 	kver := c.KernelRelease()
 	runningOK := false
 	if kver != "" && caErr == nil {
@@ -563,7 +571,7 @@ func cmdStatus(c *Config) error {
 	}
 	check(runningOK, "running kernel", kver)
 
-	// 10. unsigned modules (bit 13 = 8192 is TAINT_UNSIGNED_MODULE; bit 12 = 4096 TAINT_OOT_MODULE is allowed)
+	// 11. unsigned modules (bit 13 = 8192 is TAINT_UNSIGNED_MODULE; bit 12 = 4096 TAINT_OOT_MODULE is allowed)
 	taintStr := readTrimmed(c.ProcTainted)
 	taint, taintErr := strconv.ParseUint(taintStr, 10, 64)
 	if taintErr != nil {
@@ -571,7 +579,7 @@ func cmdStatus(c *Config) error {
 	}
 	check(taintErr == nil && (taint&8192) == 0, "unsigned modules", fmt.Sprintf("tainted=%d", taint))
 
-	// 11. ESP loader
+	// 12. ESP loader
 	esp, boot, partErr := c.bootPartitions()
 	if partErr != nil {
 		check(false, "ESP loader", partErr.Error())
@@ -591,7 +599,7 @@ func cmdStatus(c *Config) error {
 		}
 	}
 
-	// 12. ESP/XBOOTLDR kernel + Type 1 entry & initramfs
+	// 13. ESP/XBOOTLDR kernel + Type 1 entry & initramfs
 	ns, nsErr := readNamespace(c)
 	storedVmlinuz := storedPreferredVmlinuz(c)
 	switch {
@@ -617,7 +625,7 @@ func cmdStatus(c *Config) error {
 		}
 	}
 
-	// 13. sbctl tracking
+	// 14. sbctl tracking
 	tracked, trackErr := sbctlTrackedOmarchyPaths(c)
 	switch {
 	case trackErr != nil:
@@ -629,7 +637,7 @@ func cmdStatus(c *Config) error {
 			"tracked by sbctl (untrack with sbctl remove-file or re-run omarchy-boot-secure enable --yes): "+strings.Join(tracked, ","))
 	}
 
-	// 14. mkinitcpio sbctl hook
+	// 15. mkinitcpio sbctl hook
 	if _, err := os.Stat(c.UsrSBCTLPost); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			check(true, "mkinitcpio sbctl hook", "not installed")
