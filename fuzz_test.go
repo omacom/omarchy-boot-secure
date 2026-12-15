@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"testing"
 )
@@ -36,6 +37,60 @@ func FuzzParseESLCerts(f *testing.F) {
 		for _, c := range certs {
 			if len(c) == 0 {
 				t.Fatalf("parseESLCerts returned empty certificate")
+			}
+		}
+	})
+}
+
+func FuzzParseTPM2PCR7DBAuthorities(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte{0x00, 0x00, 0x00, 0x00})
+	f.Add(make([]byte, 32))
+
+	// Valid Spec ID Event03 header + one PCR 7 EV_EFI_VARIABLE_AUTHORITY for db.
+	var spec bytes.Buffer
+	spec.WriteString(tcgSpecIDEvent03Signature)
+	_ = binary.Write(&spec, binary.LittleEndian, uint32(0))
+	spec.Write([]byte{0, 2, 106, 2})
+	_ = binary.Write(&spec, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&spec, binary.LittleEndian, uint16(11))
+	_ = binary.Write(&spec, binary.LittleEndian, uint16(32))
+	spec.WriteByte(0)
+
+	var log bytes.Buffer
+	_ = binary.Write(&log, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&log, binary.LittleEndian, uint32(evNoAction))
+	log.Write(make([]byte, 20))
+	_ = binary.Write(&log, binary.LittleEndian, uint32(spec.Len()))
+	log.Write(spec.Bytes())
+	f.Add(log.Bytes())
+
+	var ev bytes.Buffer
+	ev.Write(efiSecDBGUIDWire[:])
+	_ = binary.Write(&ev, binary.LittleEndian, uint64(2))
+	_ = binary.Write(&ev, binary.LittleEndian, uint64(20))
+	ev.Write(uefiDBNameUTF16LE)
+	ev.Write(make([]byte, 16))
+	ev.Write([]byte{0x30, 0x82, 0x01, 0x00})
+
+	_ = binary.Write(&log, binary.LittleEndian, uint32(pcrSecureBoot))
+	_ = binary.Write(&log, binary.LittleEndian, uint32(evEFIVariableAuthority))
+	_ = binary.Write(&log, binary.LittleEndian, uint32(1))
+	sum256 := sha256.Sum256(ev.Bytes())
+	_ = binary.Write(&log, binary.LittleEndian, uint16(tpmAlgSHA256))
+	log.Write(sum256[:])
+	_ = binary.Write(&log, binary.LittleEndian, uint32(ev.Len()))
+	log.Write(ev.Bytes())
+	f.Add(log.Bytes())
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		certs, err := parseTPM2PCR7DBAuthorities(data)
+		if err != nil {
+			return
+		}
+		for _, c := range certs {
+			if len(c) == 0 {
+				t.Fatalf("parseTPM2PCR7DBAuthorities returned empty certificate")
 			}
 		}
 	})

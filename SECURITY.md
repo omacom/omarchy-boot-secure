@@ -30,7 +30,9 @@ booted binary. Enrolling local `sbctl` keys therefore changes PCR 7 on every
 machine and invalidates existing PCR 7-bound TPM unlocks (such as BitLocker or
 `systemd-cryptenroll --tpm2-pcrs=7`); verifiers replay the TPM event log and
 check the authority events rather than comparing against a static PCR 7
-digest. UEFI `dbx` updates remain managed by `fwupd`.
+digest. `omarchy-boot-secure status` reads the kernel TPM 2.0 event log to
+confirm firmware recorded a PCR 7 `EV_EFI_VARIABLE_AUTHORITY` measurement for
+Omarchy's Root CA in `db`. UEFI `dbx` updates remain managed by `fwupd`.
 
 ## Releases
 
