@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
 	"testing"
@@ -82,6 +83,16 @@ func FuzzParseTPM2PCR7DBAuthorities(f *testing.F) {
 	_ = binary.Write(&log, binary.LittleEndian, uint32(ev.Len()))
 	log.Write(ev.Bytes())
 	f.Add(log.Bytes())
+
+	// Valid legacy TCG 1.2 SHA-1 event log with one PCR 7 EV_EFI_VARIABLE_AUTHORITY for db.
+	var legacy bytes.Buffer
+	sum1 := sha1.Sum(ev.Bytes())
+	_ = binary.Write(&legacy, binary.LittleEndian, uint32(pcrSecureBoot))
+	_ = binary.Write(&legacy, binary.LittleEndian, uint32(evEFIVariableAuthority))
+	legacy.Write(sum1[:])
+	_ = binary.Write(&legacy, binary.LittleEndian, uint32(ev.Len()))
+	legacy.Write(ev.Bytes())
+	f.Add(legacy.Bytes())
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		certs, err := parseTPM2PCR7DBAuthorities(data)
