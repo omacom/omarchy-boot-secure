@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -119,6 +122,108 @@ func hasDefaultEFIVars(c *Config) (bool, error) {
 	return false, nil
 }
 
+// stageVendorCerts copies the maker's own db and KEK certificates into sbctl's
+// custom folders. sbctl replaces both variables, and --firmware-builtin can only
+// bring the maker's certificates back on firmware with dbDefault or KEKDefault.
+func stageVendorCerts(c *Config, keysDir string, caDER []byte) error {
+	if isASUSOrGigabyte(c) {
+		return nil
+	}
+	if hasDefaults, err := hasDefaultEFIVars(c); err != nil || hasDefaults {
+		return err
+	}
+	ca, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		return fmt.Errorf("parse Root CA certificate: %w", err)
+	}
+
+	for _, v := range []struct{ name, guid string }{
+		{"db", efiSecDBGUID},
+		{"KEK", efiGlobalGUID},
+	} {
+		raw, err := readSystemFile(filepath.Join(c.EFIVarsDir, v.name+"-"+v.guid))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("read firmware %s: %w", v.name, err)
+		}
+		certs, err := parseESLCerts(raw)
+		if err != nil {
+			return fmt.Errorf("parse firmware %s: %w", v.name, err)
+		}
+		dir := filepath.Join(keysDir, "custom", v.name)
+		for _, der := range certs {
+			cert, err := x509.ParseCertificate(der)
+			if err != nil {
+				c.outf("Not keeping an unreadable certificate from firmware %s: %v\n", v.name, err)
+				continue
+			}
+			// sbctl adds its own and Microsoft's certificates itself, and an
+			// older Omarchy CA or sbctl key must not outlive its replacement.
+			if slices.Contains(cert.Subject.Organization, "Microsoft Corporation") ||
+				cert.Subject.CommonName == "Database Key" ||
+				cert.Subject.CommonName == "Key Exchange Key" ||
+				bytes.Equal(cert.RawSubject, ca.RawSubject) {
+				continue
+			}
+			c.outf("Keeping the maker's certificate in firmware %s: %s\n", v.name, cert.Subject)
+			// sbctl refuses to enroll when two custom files hold the same certificate.
+			staged, err := dirHasFile(dir, der)
+			if err != nil {
+				return fmt.Errorf("inspect sbctl custom %s dir: %w", v.name, err)
+			}
+			if staged {
+				continue
+			}
+			if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // matches sbctl custom db directory mode
+				return fmt.Errorf("create sbctl custom %s dir: %w", v.name, err)
+			}
+			path := filepath.Join(dir, fmt.Sprintf("firmware-%x.der", sha256.Sum256(der)))
+			if err := atomicWriteFile(path, der, 0o644); err != nil {
+				return fmt.Errorf("stage firmware %s certificate for sbctl: %w", v.name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func dirHasFile(dir string, data []byte) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		existing, err := readSystemFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return false, err
+		}
+		if bytes.Equal(existing, data) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// pkWriteProtected reports whether sbctl stopped at a PK the firmware refuses
+// to have written. Samsung's Galaxy Book4 Edge 16 drops its PK while Secure Boot
+// is off, answers EFI_WRITE_PROTECTED (EROFS) to a new one, and puts its own back
+// when Secure Boot is turned on, keeping the db and KEK it finds. sbctl writes
+// db, KEK and PK in that order, so both are in by then.
+func pkWriteProtected(c *Config, sbctlErr string) bool {
+	if !strings.Contains(sbctlErr, "PK-"+efiGlobalGUID+": "+syscall.EROFS.Error()) {
+		return false
+	}
+	present, err := pkPresent(c)
+	return err == nil && !present
+}
+
 func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 	enrolled, err := caInDB(c, caDER)
 	if err != nil {
@@ -165,6 +270,7 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		return fmt.Errorf("stage Omarchy CA for sbctl: %w", err)
 	}
 
+	firmwareKeepsPK := false
 	switch mode {
 	case keyWriteSetup, keyWriteAudit:
 		// sbctl always enrolls its local PK, KEK, and db certificate alongside
@@ -174,6 +280,9 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		// per-image EV_EFI_VARIABLE_AUTHORITY events record the verifying
 		// certificate (Omarchy Root CA). UEFI dbx updates remain managed by fwupd.
 		if err := ensureSBCTLKeys(c, keysDir); err != nil {
+			return err
+		}
+		if err := stageVendorCerts(c, keysDir, caDER); err != nil {
 			return err
 		}
 
@@ -194,7 +303,10 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 				}
 			}()
 			if _, errOut, err := c.RunCmd("sbctl", args...); err != nil {
-				return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", formatCmdErr(errOut, err))
+				msg := formatCmdErr(errOut, err)
+				if firmwareKeepsPK = pkWriteProtected(c, msg); !firmwareKeepsPK {
+					return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", msg)
+				}
 			}
 			break
 		}
@@ -235,6 +347,14 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 			return nil
 		}
 		return fmt.Errorf("read back UEFI SetupMode after enrollment: %w", err)
+	}
+	if firmwareKeepsPK {
+		// Nothing enforces until Secure Boot is turned on by hand, so disable
+		// stays available.
+		_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
+		c.outln("Keys are enrolled. This firmware keeps its own platform key and leaves Secure Boot off until you turn it on.")
+		c.outln("Restart into the UEFI firmware settings and set Secure Boot to on. If Omarchy does not start with it on, turn it off again.")
+		return nil
 	}
 	if postSetupMode != 0 {
 		if !pkEnrolled(c) {

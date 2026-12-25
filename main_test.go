@@ -30,7 +30,7 @@ type testCert struct {
 	sha256 string
 }
 
-func makeTestCert(t *testing.T, cn string) testCert {
+func makeTestCert(t *testing.T, cn string, org ...string) testCert {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -38,7 +38,7 @@ func makeTestCert(t *testing.T, cn string) testCert {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: cn},
+		Subject:      pkix.Name{CommonName: cn, Organization: org},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		IsCA:         true,
@@ -851,6 +851,169 @@ func TestEnableAcceptsFirmwareThatLeavesSetupModeAtNextBoot(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("retry must restore the pending reboot marker: %v", err)
+	}
+}
+
+func TestEnableWhenFirmwareKeepsItsOwnPK(t *testing.T) {
+	const refused = "couldn't sync keys: couldn't write efi variable: write /sys/firmware/efi/efivars/"
+	setup := func(t *testing.T, sbctlErr string) *testHarness {
+		t.Helper()
+		h := newTestHarness(t)
+		if err := os.Remove(filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID)); err != nil {
+			t.Fatal(err)
+		}
+		h.enrollErr = errors.New(sbctlErr)
+		h.onEnroll = func() {
+			writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+		}
+		return h
+	}
+	pkRefused := refused + "PK-" + efiGlobalGUID + ": read-only file system"
+
+	t.Run("asks for Secure Boot to be turned on", func(t *testing.T) {
+		h := setup(t, pkRefused)
+		// A second run before Secure Boot is turned on ends the same way.
+		for range 2 {
+			h.stdout.Reset()
+			if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+				t.Fatalf("enable failed with db and KEK in: %s", h.stderr.String())
+			}
+			if !strings.Contains(h.stdout.String(), "UEFI firmware settings and set Secure Boot to on") {
+				t.Fatalf("enable did not say to turn Secure Boot on:\n%s", h.stdout.String())
+			}
+		}
+		if got := stateGet(h.cfg, "secure_boot"); got != "enabled" {
+			t.Fatalf("secure_boot=%q, want enabled", got)
+		}
+		// Firmware does not enforce at the next boot by itself, so the user can
+		// still back out in this one.
+		if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
+			t.Fatalf("disable refused: %s", h.stderr.String())
+		}
+	})
+
+	for name, sbctlErr := range map[string]string{
+		"KEK refused":        refused + "KEK-" + efiGlobalGUID + ": read-only file system",
+		"PK fails otherwise": refused + "PK-" + efiGlobalGUID + ": operation not permitted",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := setup(t, sbctlErr)
+			if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 || !strings.Contains(h.stderr.String(), "enroll-keys failed") {
+				t.Fatalf("rc=%d, want the sbctl failure: %s", rc, h.stderr.String())
+			}
+		})
+	}
+
+	t.Run("a PK is present", func(t *testing.T) {
+		h := setup(t, pkRefused)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), []byte{6, 0, 0, 0, 1, 2, 3}, 0o644)
+		if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+			t.Fatal("enable succeeded with a foreign PK in place")
+		}
+	})
+
+	t.Run("CA did not reach db", func(t *testing.T) {
+		h := setup(t, pkRefused)
+		h.onEnroll = nil
+		if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 || !strings.Contains(h.stderr.String(), "not found in firmware db") {
+			t.Fatalf("rc=%d, want a readback failure: %s", rc, h.stderr.String())
+		}
+	})
+}
+
+func TestEnableKeepsTheMakersCertificates(t *testing.T) {
+	microsoft := makeTestCert(t, "Windows UEFI CA 2023", "Microsoft Corporation")
+	makerDB := makeTestCert(t, "Samsung Mobile Experience WOA DB")
+	makerKEK := makeTestCert(t, "Samsung Mobile Experience WOA KEK")
+
+	setup := func(t *testing.T) *testHarness {
+		t.Helper()
+		h := newTestHarness(t)
+		if err := os.Remove(filepath.Join(h.cfg.EFIVarsDir, "dbDefault-"+efiGlobalGUID)); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(
+			microsoft.der,
+			makerDB.der,
+			makeTestCert(t, "Database Key").der, // sbctl key of an earlier install
+			makeTestCert(t, "Omarchy Test Root CA").der, // replaced Omarchy CA
+		), 0o644)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "KEK-"+efiGlobalGUID), buildX509ESLVar(
+			microsoft.der, makerKEK.der, makeTestCert(t, "Key Exchange Key").der,
+		), 0o644)
+		return h
+	}
+	staged := func(t *testing.T, h *testHarness, name string) [][]byte {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(h.cfg.SBCTLKeysDir, "custom", name, "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var certs [][]byte
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(data, h.ca.der) {
+				certs = append(certs, data)
+			}
+		}
+		return certs
+	}
+	only := func(certs [][]byte, want []byte) bool {
+		return len(certs) == 1 && bytes.Equal(certs[0], want)
+	}
+
+	t.Run("without firmware defaults", func(t *testing.T) {
+		h := setup(t)
+		h.onEnroll = func() {
+			if !only(staged(t, h, "db"), makerDB.der) || !only(staged(t, h, "KEK"), makerKEK.der) {
+				t.Errorf("sbctl must find exactly the maker's certificates: db=%d KEK=%d", len(staged(t, h, "db")), len(staged(t, h, "KEK")))
+			}
+		}
+		if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+			t.Fatalf("enable failed: %s", h.stderr.String())
+		}
+		if !slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --ignore-immutable") {
+			t.Fatalf("sbctl did not enroll: %v", h.cmdLog)
+		}
+		if !strings.Contains(h.stdout.String(), "Samsung Mobile Experience WOA DB") {
+			t.Fatalf("enable did not name the certificate it keeps:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("already staged by hand", func(t *testing.T) {
+		h := setup(t)
+		writeFile(t, filepath.Join(h.cfg.SBCTLKeysDir, "custom", "db", "samsung.der"), makerDB.der, 0o644)
+		if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+			t.Fatalf("enable failed: %s", h.stderr.String())
+		}
+		if certs := staged(t, h, "db"); !only(certs, makerDB.der) {
+			t.Fatalf("staged %d copies, want 1", len(certs))
+		}
+	})
+
+	for name, change := range map[string]func(t *testing.T, h *testHarness){
+		"with firmware defaults": func(t *testing.T, h *testHarness) {
+			t.Helper()
+			writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "dbDefault-"+efiGlobalGUID), []byte{6, 0, 0, 0, 1}, 0o644)
+		},
+		"on ASUS": func(t *testing.T, h *testHarness) {
+			t.Helper()
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "board_vendor"), []byte("ASUSTeK COMPUTER INC.\n"), 0o644)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := setup(t)
+			change(t, h)
+			if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+				t.Fatalf("enable failed: %s", h.stderr.String())
+			}
+			if n := len(staged(t, h, "db")) + len(staged(t, h, "KEK")); n != 0 {
+				t.Fatalf("staged %d certificates, want none", n)
+			}
+		})
 	}
 }
 
