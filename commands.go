@@ -476,12 +476,17 @@ func cmdStatus(c *Config) error {
 		tpmVer = "none"
 	}
 	_, tpmDevErr := os.Stat(filepath.Join(c.DevDir, "tpmrm0"))
-	tpmSHA256 := hasTPMSHA256Bank(c)
+	tpmBank := tpmPCRBank(c)
 	tpmDetail := "version=" + tpmVer
-	if tpmDevErr == nil && tpmVer == "2" && !tpmSHA256 {
-		tpmDetail += "; SHA-256 PCR bank inactive"
+	if tpmDevErr == nil && tpmVer == "2" {
+		switch tpmBank {
+		case "sha1":
+			tpmDetail += "; SHA-1 PCR bank active"
+		case "":
+			tpmDetail += "; no active SHA-256 or SHA-1 PCR bank"
+		}
 	}
-	check(tpmDevErr == nil && tpmVer == "2" && tpmSHA256, "TPM 2.0", tpmDetail)
+	check(tpmDevErr == nil && tpmVer == "2" && tpmBank != "", "TPM 2.0", tpmDetail)
 
 	// 5. IOMMU
 	cmdlineTokens := splitKernelCmdline(readTrimmed(c.ProcCmdline))

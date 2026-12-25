@@ -88,11 +88,16 @@ func storedPreferredVmlinuz(c *Config) string {
 	return signedKernelInDir(c, filepath.Join(c.StoreDir, "images", filepath.Base(target)))
 }
 
-// hasTPMSHA256Bank reports whether tpm0 exposes an active SHA-256 PCR bank
-// (Linux drivers/char/tpm/tpm-sysfs.c creates /sys/class/tpm/tpm0/pcr-sha256).
-func hasTPMSHA256Bank(c *Config) bool {
-	info, err := os.Stat(filepath.Join(c.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
-	return err == nil && info.IsDir()
+// tpmPCRBank returns the preferred active PCR bank exposed by tpm0
+// ("sha256", "sha1", or ""), matching Linux drivers/char/tpm/tpm-sysfs.c.
+func tpmPCRBank(c *Config) string {
+	tpmDir := filepath.Join(c.SysDir, "class", "tpm", "tpm0")
+	for _, bank := range []string{"sha256", "sha1"} {
+		if info, err := os.Stat(filepath.Join(tpmDir, "pcr-"+bank)); err == nil && info.IsDir() {
+			return bank
+		}
+	}
+	return ""
 }
 
 const (
@@ -461,8 +466,8 @@ func hardwareProblems(c *Config) []string {
 	tpmVer := readTrimmed(filepath.Join(c.SysDir, "class", "tpm", "tpm0", "tpm_version_major"))
 	if _, err := os.Stat(tpmDev); err != nil || tpmVer != "2" {
 		problems = append(problems, fmt.Sprintf("No TPM 2.0 device found (%s).", tpmDev))
-	} else if !hasTPMSHA256Bank(c) {
-		problems = append(problems, "TPM 2.0 device has no active SHA-256 PCR bank (/sys/class/tpm/tpm0/pcr-sha256 missing).")
+	} else if tpmPCRBank(c) == "" {
+		problems = append(problems, "TPM 2.0 device has no active SHA-256 or SHA-1 PCR bank (/sys/class/tpm/tpm0/pcr-sha256 and pcr-sha1 missing).")
 	}
 
 	if ok, err := hasIOMMUHW(c); err != nil {
