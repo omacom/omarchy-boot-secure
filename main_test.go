@@ -619,8 +619,17 @@ func TestPreflightChecks(t *testing.T) {
 		}, "Intel and T2 Macs"},
 		{"t2_pkg", func(h *testHarness) { h.t2Present = true }, "Intel and T2 Macs"},
 		{"zbook_ultra", func(h *testHarness) {
-			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("HP ZBook Ultra G3a 16\n"), 0o644)
-		}, "ZBook Ultra G3a 16"},
+			h.cfg.KernelRelease = func() string { return "7.3.10-5-omarchy" }
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("HP\n"), 0o644)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("HP ZBook Ultra G3a 16 inch Mobile Workstation PC\n"), 0o644)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "board_name"), []byte("8F6D\n"), 0o644)
+		}, "needs linux-omarchy 7.3.10-6 or newer"},
+		{"zbook_ultra_other_board", func(h *testHarness) {
+			h.cfg.KernelRelease = func() string { return "7.3.10-6-omarchy" }
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("HP\n"), 0o644)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("HP ZBook Ultra G3a 16 inch Mobile Workstation PC\n"), 0o644)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "board_name"), []byte("8F6E\n"), 0o644)
+		}, "requires IOMMU passthrough"},
 		{"steam_deck_jupiter", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Valve\n"), 0o644)
 			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("Jupiter\n"), 0o644)
@@ -2545,6 +2554,83 @@ func TestPreflightExtraSignatureGuidesGuardSBCTL(t *testing.T) {
 			t.Fatalf("must not mention guard-sbctl when hook is already guarded, got:\n%s", stderr)
 		}
 	})
+}
+
+func TestCheckHardwareZBookNeedsSleepFix(t *testing.T) {
+	kernels := []struct {
+		kver string
+		want bool
+	}{
+		{"7.3.10-5-omarchy", false},
+		{"7.3.9-7-omarchy", false},
+		{"7.3.10-6-omarchy", true},
+		{"7.3.10-10-omarchy", true},
+		{"7.3.10-6-omarchy-eevdf", true},
+		{"7.3.10-6-omarchy-muqss", true},
+		{"7.4.0-1-omarchy-eevdf", true},
+		{"7.3.10-6-custom-omarchy", false},
+		{"7.3.10-6-omarchyfoo", false},
+		{"7.3.10-6-omarchy-bore", false},
+		{"7.4.-1-0-omarchy", false},
+		{" 7.3.10-6-omarchy", false},
+		{"+7.3.10-6-omarchy", false},
+		{"7.4.1-arch1-1", false},
+		{"6.18.66-1-lts", false},
+		{"", false},
+	}
+	for _, tc := range kernels {
+		t.Run("kernel/"+tc.kver, func(t *testing.T) {
+			h := newTestHarness(t)
+			h.cfg.KernelRelease = func() string { return tc.kver }
+			dmiDir := filepath.Join(h.cfg.SysDir, "class", "dmi", "id")
+			writeFile(t, filepath.Join(dmiDir, "sys_vendor"), []byte("HP\n"), 0o644)
+			writeFile(t, filepath.Join(dmiDir, "product_name"), []byte("HP ZBook Ultra G3a 16 inch Mobile Workstation PC\n"), 0o644)
+			writeFile(t, filepath.Join(dmiDir, "board_name"), []byte("8F6D\n"), 0o644)
+			got := run([]string{"--check-hardware"}, h.cfg) == 0
+			if got != tc.want {
+				t.Fatalf("kernel %q: supported = %v, want %v: %s", tc.kver, got, tc.want, h.stderr.String())
+			}
+			if !tc.want && !strings.Contains(h.stderr.String(), "needs linux-omarchy 7.3.10-6 or newer") {
+				t.Fatalf("kernel %q: unexpected stderr: %s", tc.kver, h.stderr.String())
+			}
+		})
+	}
+
+	dmiCases := []struct {
+		name   string
+		vendor string
+		prod   string
+		family string
+		board  string
+	}{
+		{"missing_board_name", "HP", "HP ZBook Ultra G3a 16 inch Mobile Workstation PC", "", ""},
+		{"different_board_name", "HP", "HP ZBook Ultra G3a 16 inch Mobile Workstation PC", "", "8F6E"},
+		{"lowercase_board_name", "HP", "HP ZBook Ultra G3a 16 inch Mobile Workstation PC", "", "8f6d"},
+		{"wrong_vendor", "Dell Inc.", "HP ZBook Ultra G3a 16 inch Mobile Workstation PC", "", "8F6D"},
+		{"short_product_name", "HP", "HP ZBook Ultra G3a 16", "", "8F6D"},
+		{"product_family_only", "HP", "Other", "ZBook Ultra G3a 16", "8F6D"},
+	}
+	for _, tc := range dmiCases {
+		t.Run("dmi/"+tc.name, func(t *testing.T) {
+			h := newTestHarness(t)
+			h.cfg.KernelRelease = func() string { return "7.3.10-6-omarchy" }
+			dmiDir := filepath.Join(h.cfg.SysDir, "class", "dmi", "id")
+			writeFile(t, filepath.Join(dmiDir, "sys_vendor"), []byte(tc.vendor+"\n"), 0o644)
+			writeFile(t, filepath.Join(dmiDir, "product_name"), []byte(tc.prod+"\n"), 0o644)
+			if tc.family != "" {
+				writeFile(t, filepath.Join(dmiDir, "product_family"), []byte(tc.family+"\n"), 0o644)
+			}
+			if tc.board != "" {
+				writeFile(t, filepath.Join(dmiDir, "board_name"), []byte(tc.board+"\n"), 0o644)
+			}
+			if rc := run([]string{"--check-hardware"}, h.cfg); rc == 0 {
+				t.Fatalf("%s: expected refusal, got exit 0", tc.name)
+			}
+			if !strings.Contains(h.stderr.String(), "requires IOMMU passthrough") {
+				t.Fatalf("%s: expected passthrough refusal, got: %s", tc.name, h.stderr.String())
+			}
+		})
+	}
 }
 
 func TestCheckHardware(t *testing.T) {
