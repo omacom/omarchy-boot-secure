@@ -54,7 +54,7 @@
     },
     {
       "id": "fail-closed-ca-and-enrollment",
-      "rule": "Never weaken the pinned Omarchy Secure Boot Root CA SHA-256 verification on both DER and PEM files (outside the explicit OMARCHY_BOOT_CA_SHA256 lab override). Never accept EFI binaries with extra or foreign signatures, never skip TPM 2.0 SHA-256 bank or IOMMU preflight checks or kexec posture verification in status/entry checks, refuse disable while firmware Secure Boot is enforced or an active pending-reboot marker exists unless --force is passed, and clear the pending-reboot marker on Setup Mode enrollment failure only if firmware is still in Setup Mode (SetupMode=1). In Setup Mode, publish and verify signed Type 1 entries before enrolling keys; in User Mode, append Omarchy's Root CA to db before touching active boot entries.",
+      "rule": "Never weaken the pinned Omarchy Secure Boot Root CA SHA-256 verification on both DER and PEM files (outside the explicit OMARCHY_BOOT_CA_SHA256 lab override). Never accept EFI binaries with extra or foreign signatures, never skip TPM 2.0 active PCR bank (SHA-256 or SHA-1) or IOMMU preflight checks or kexec posture verification in status/entry checks, refuse disable while firmware Secure Boot is enforced or an active pending-reboot marker exists unless --force is passed, and clear the pending-reboot marker on Setup Mode enrollment failure only if firmware is still in Setup Mode (SetupMode=1). In Setup Mode, publish and verify signed Type 1 entries before enrolling keys; in User Mode, append Omarchy's Root CA to db before touching active boot entries.",
       "scope": [
         "ca.go",
         "commands.go",
