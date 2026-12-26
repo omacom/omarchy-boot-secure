@@ -5,7 +5,6 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -472,10 +471,19 @@ func TestStatusPCR7Authority(t *testing.T) {
 		}
 	})
 
+	loadMSCert := func(t *testing.T, file string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("testdata", "microsoft-db", file))
+		if err != nil {
+			t.Fatalf("read Microsoft test cert %s: %v", file, err)
+		}
+		return data
+	}
+
 	t.Run("omarchy_ca_alongside_oprom_ca_passes", func(t *testing.T) {
 		h := makePassingStatus(t)
-		ms := makeTestCert(t, "Microsoft UEFI CA 2011")
-		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, ms.der, h.ca.der), 0o644)
+		msDER := loadMSCert(t, "MicCorUEFCA2011_2011-06-27.der")
+		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, msDER, h.ca.der), 0o644)
 		if rc := run([]string{"status"}, h.cfg); rc != 0 {
 			t.Fatalf("expected status 0 when Omarchy CA is alongside GPU OpROM CA:\n%s", h.stdout.String())
 		}
@@ -541,29 +549,47 @@ func TestStatusPCR7Authority(t *testing.T) {
 		}
 	})
 
-	t.Run("standard_microsoft_cas_pass_quietly", func(t *testing.T) {
-		for _, cn := range []string{
-			"Microsoft Corporation UEFI CA 2011",
-			"Microsoft UEFI CA 2023",
-			"Microsoft Windows Production PCA 2011",
-			"Windows UEFI CA 2023",
+	t.Run("standard_microsoft_cas_pass", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			file string
+		}{
+			{"Microsoft Corporation UEFI CA 2011", "MicCorUEFCA2011_2011-06-27.der"},
+			{"Microsoft UEFI CA 2023", "microsoft-uefi-ca-2023.der"},
+			{"Microsoft Windows Production PCA 2011", "MicWinProPCA2011_2011-10-19.der"},
+			{"Windows UEFI CA 2023", "windows-uefi-ca-2023.der"},
 		} {
-			t.Run(cn, func(t *testing.T) {
+			t.Run(tc.name, func(t *testing.T) {
 				h := makePassingStatus(t)
-				ms := makeTestCert(t, cn)
-				writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, ms.der), 0o644)
+				msDER := loadMSCert(t, tc.file)
+				writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, msDER), 0o644)
 				if rc := run([]string{"status"}, h.cfg); rc != 0 {
-					t.Fatalf("expected status 0 for %s:\n%s", cn, h.stdout.String())
+					t.Fatalf("expected status 0 for %s:\n%s", tc.name, h.stdout.String())
 				}
 				want := "PASS  PCR 7 authority        Omarchy CA verified by firmware\n"
 				if !strings.Contains(h.stdout.String(), want) {
-					t.Fatalf("expected quiet PASS line %q, got:\n%s", want, h.stdout.String())
+					t.Fatalf("expected PASS line %q, got:\n%s", want, h.stdout.String())
 				}
 			})
 		}
 	})
 
+	t.Run("spoofed_microsoft_cn_fails_closed", func(t *testing.T) {
+		h := makePassingStatus(t)
+		spoofed := makeTestCert(t, "Microsoft UEFI CA 2023")
+		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, spoofed.der), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc == 0 {
+			t.Fatalf("expected status failure for spoofed Microsoft CN cert:\n%s", h.stdout.String())
+		}
+		out := h.stdout.String()
+		if !strings.Contains(out, "FAIL  PCR 7 authority") ||
+			!strings.Contains(out, "Microsoft UEFI CA 2023 (untrusted sha256:") {
+			t.Fatalf("expected untrusted sha256 detail for spoofed Microsoft CN, got:\n%s", out)
+		}
+	})
+
 	t.Run("ms_option_rom_2023_fails", func(t *testing.T) {
+		optROMDER := loadMSCert(t, "microsoft-option-rom-uefi-ca-2023.der")
 		for _, order := range []struct {
 			name         string
 			omarchyFirst bool
@@ -573,118 +599,52 @@ func TestStatusPCR7Authority(t *testing.T) {
 		} {
 			t.Run(order.name, func(t *testing.T) {
 				h := makePassingStatus(t)
-				optROM := makeTestCert(t, "Microsoft Option ROM UEFI CA 2023")
-				certs := [][]byte{optROM.der, h.ca.der}
+				certs := [][]byte{optROMDER, h.ca.der}
 				if order.omarchyFirst {
-					certs = [][]byte{h.ca.der, optROM.der}
+					certs = [][]byte{h.ca.der, optROMDER}
 				}
 				writeFile(t, logPath(h), buildDBAuthorityEventLog(t, certs...), 0o644)
 				if rc := run([]string{"status"}, h.cfg); rc == 0 {
-					t.Fatalf("expected status failure when %s is in PCR 7:\n%s", "Microsoft Option ROM UEFI CA 2023", h.stdout.String())
+					t.Fatalf("expected status failure when Microsoft Option ROM UEFI CA 2023 is in PCR 7:\n%s", h.stdout.String())
 				}
 				out := h.stdout.String()
-				if !strings.Contains(out, "FAIL  PCR 7 authority") || !strings.Contains(out, "Microsoft Option ROM UEFI CA 2023") {
-					t.Fatalf("expected PCR 7 FAIL naming %s, got:\n%s", "Microsoft Option ROM UEFI CA 2023", out)
+				if !strings.Contains(out, "FAIL  PCR 7 authority") ||
+					!strings.Contains(out, "Microsoft Option ROM UEFI CA 2023") ||
+					!strings.Contains(out, "Easy Anti-Cheat") {
+					t.Fatalf("expected PCR 7 FAIL naming Option ROM CA 2023 and EAC hint, got:\n%s", out)
 				}
 			})
 		}
 	})
 
-	t.Run("local_sbctl_db_pem_fails", func(t *testing.T) {
-		h := makePassingStatus(t)
-		localDB := makeTestCert(t, "Workstation Local DB")
-		writeFile(t, filepath.Join(h.cfg.SBCTLKeysDir, "db", "db.pem"), localDB.pem, 0o600)
-		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, localDB.der), 0o644)
-		if rc := run([]string{"status"}, h.cfg); rc == 0 {
-			t.Fatalf("expected status failure when local sbctl db.pem is in PCR 7:\n%s", h.stdout.String())
-		}
-		out := h.stdout.String()
-		if !strings.Contains(out, "FAIL  PCR 7 authority") || !strings.Contains(out, "local sbctl db key (Workstation Local DB)") {
-			t.Fatalf("expected local sbctl db key FAIL detail, got:\n%s", out)
-		}
-	})
-
-	t.Run("local_sbctl_conf_db_pubkey_fails", func(t *testing.T) {
-		h := makePassingStatus(t)
-		localDB := makeTestCert(t, "Workstation Local DB")
-		customPubkey := filepath.Join(h.root, "separate-keys", "custom-db.pem")
-		writeFile(t, customPubkey, localDB.pem, 0o600)
-		customFiles := filepath.Join(h.root, "custom-sbctl", "files.json")
-		h.cfg.SBCTLKeysDir = ""
-		h.cfg.SBCTLFilesJSON = ""
-		writeFile(t, h.cfg.SBCTLConf, []byte("keys:\n  db:\n    pubkey: "+customPubkey+"\n"), 0o644)
-		confJSON, err := json.Marshal(sbctlRuntimeConfig{
-			Keydir:  filepath.Join(h.root, "unused-keydir"),
-			FilesDB: customFiles,
-			Keys:    &sbctlKeysConfig{DB: &sbctlKeyConfig{Pubkey: customPubkey}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.sbctlConfJSON = string(confJSON)
-		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, localDB.der), 0o644)
-		if rc := run([]string{"status"}, h.cfg); rc == 0 {
-			t.Fatalf("expected status failure when sbctl.conf keys.db.pubkey is in PCR 7:\n%s", h.stdout.String())
-		}
-		out := h.stdout.String()
-		if !strings.Contains(out, "FAIL  PCR 7 authority") || !strings.Contains(out, "local sbctl db key (Workstation Local DB)") {
-			t.Fatalf("expected local sbctl db key FAIL detail, got:\n%s", out)
-		}
-	})
-
-	t.Run("sbctl_default_cn_fails_without_db_pem", func(t *testing.T) {
+	t.Run("unexpected_authorities_fail_closed", func(t *testing.T) {
 		h := makePassingStatus(t)
 		sbctlDB := makeTestCert(t, "Database Key")
-		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, sbctlDB.der), 0o644)
-		if rc := run([]string{"status"}, h.cfg); rc == 0 {
-			t.Fatalf("expected status failure when CN=Database Key is in PCR 7:\n%s", h.stdout.String())
-		}
-		out := h.stdout.String()
-		if !strings.Contains(out, "FAIL  PCR 7 authority") || !strings.Contains(out, "local sbctl db key (Database Key)") {
-			t.Fatalf("expected Database Key FAIL detail, got:\n%s", out)
-		}
-	})
-
-	t.Run("unexpected_oem_ca_passes_and_surfaces_deduped", func(t *testing.T) {
-		h := makePassingStatus(t)
+		customDB := makeTestCert(t, "Workstation Local DB")
 		oem := makeTestCert(t, "Dell Inc. UEFI CA")
-		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, oem.der, oem.der), 0o644)
-		if rc := run([]string{"status"}, h.cfg); rc != 0 {
-			t.Fatalf("expected status 0 for OEM CA alongside Omarchy CA:\n%s", h.stdout.String())
-		}
-		want := "PASS  PCR 7 authority        Omarchy CA verified by firmware (also saw: Dell Inc. UEFI CA)\n"
-		if !strings.Contains(h.stdout.String(), want) {
-			t.Fatalf("expected deduped OEM CA PASS detail %q, got:\n%s", want, h.stdout.String())
-		}
-	})
-
-	t.Run("non_x509_and_empty_cn_fail", func(t *testing.T) {
-		h := makePassingStatus(t)
-		rawHash := bytes.Repeat([]byte{0xab}, sha256.Size)
 		unnamed := makeTestCert(t, "")
-		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, rawHash, unnamed.der), 0o644)
+		rawHash := bytes.Repeat([]byte{0xab}, sha256.Size)
+		writeFile(t, logPath(h), buildDBAuthorityEventLog(t,
+			h.ca.der, sbctlDB.der, customDB.der, oem.der, oem.der, unnamed.der, rawHash,
+		), 0o644)
 		if rc := run([]string{"status"}, h.cfg); rc == 0 {
-			t.Fatalf("expected status failure for non-X.509/unnamed entries alongside Omarchy CA:\n%s", h.stdout.String())
+			t.Fatalf("expected status failure for unexpected PCR 7 authorities:\n%s", h.stdout.String())
 		}
 		out := h.stdout.String()
-		if !strings.Contains(out, "FAIL  PCR 7 authority") ||
-			!strings.Contains(out, "non-X.509/hash entry (sha256:") ||
-			!strings.Contains(out, "unnamed cert (sha256:") {
-			t.Fatalf("expected non-X.509 and unnamed cert FAIL detail, got:\n%s", out)
+		for _, want := range []string{
+			"FAIL  PCR 7 authority",
+			"Database Key",
+			"Workstation Local DB",
+			"Dell Inc. UEFI CA",
+			"unnamed cert (sha256:",
+			"non-X.509/hash entry (sha256:",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in output:\n%s", want, out)
+			}
 		}
-	})
-
-	t.Run("rejected_and_extra_deduplicated_in_order", func(t *testing.T) {
-		h := makePassingStatus(t)
-		optROM := makeTestCert(t, "Microsoft Option ROM UEFI CA 2023")
-		oem := makeTestCert(t, "OEM Option ROM CA")
-		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, optROM.der, oem.der, optROM.der, oem.der), 0o644)
-		if rc := run([]string{"status"}, h.cfg); rc == 0 {
-			t.Fatalf("expected status failure when rejected authority is present:\n%s", h.stdout.String())
-		}
-		out := h.stdout.String()
-		if strings.Count(out, "Microsoft Option ROM UEFI CA 2023") != 1 || strings.Count(out, "OEM Option ROM CA") != 1 {
-			t.Fatalf("expected each authority once, got:\n%s", out)
+		if strings.Count(out, "Dell Inc. UEFI CA") != 1 {
+			t.Fatalf("expected deduplicated OEM CA, got:\n%s", out)
 		}
 	})
 

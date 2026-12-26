@@ -464,35 +464,26 @@ func pkEnrolled(c *Config) bool {
 	return err == nil && len(certs) > 0
 }
 
-type sbctlKeyConfig struct {
-	Pubkey string `json:"pubkey"`
-}
-
-type sbctlKeysConfig struct {
-	DB *sbctlKeyConfig `json:"db"`
-}
-
 type sbctlRuntimeConfig struct {
-	Keydir  string           `json:"keydir"`
-	FilesDB string           `json:"files_db"`
-	Keys    *sbctlKeysConfig `json:"keys"`
+	Keydir  string `json:"keydir"`
+	FilesDB string `json:"files_db"`
 }
 
-func resolveSBCTLConfig(c *Config) (keysDir, filesJSON, dbPubkey string, err error) {
+func resolveSBCTLPaths(c *Config) (keysDir, filesJSON string, err error) {
 	keysDir = c.SBCTLKeysDir
 	filesJSON = c.SBCTLFilesJSON
 	if keysDir != "" && filesJSON != "" {
-		return keysDir, filesJSON, filepath.Join(keysDir, "db", "db.pem"), nil
+		return keysDir, filesJSON, nil
 	}
 	if c.SBCTLConf != "" {
 		if _, statErr := os.Stat(c.SBCTLConf); statErr == nil {
 			out, errOut, runErr := c.RunCmd("sbctl", "--disable-landlock", "--json", "--config", c.SBCTLConf, "setup", "--print-config")
 			if runErr != nil {
-				return "", "", "", fmt.Errorf("read sbctl config %s: %s", c.SBCTLConf, formatCmdErr(errOut, runErr))
+				return "", "", fmt.Errorf("read sbctl config %s: %s", c.SBCTLConf, formatCmdErr(errOut, runErr))
 			}
 			var sc sbctlRuntimeConfig
 			if err := json.Unmarshal(out, &sc); err != nil {
-				return "", "", "", fmt.Errorf("parse sbctl config JSON: %w", err)
+				return "", "", fmt.Errorf("parse sbctl config JSON: %w", err)
 			}
 			if keysDir == "" && sc.Keydir != "" {
 				keysDir = sc.Keydir
@@ -500,11 +491,8 @@ func resolveSBCTLConfig(c *Config) (keysDir, filesJSON, dbPubkey string, err err
 			if filesJSON == "" && sc.FilesDB != "" {
 				filesJSON = sc.FilesDB
 			}
-			if sc.Keys != nil && sc.Keys.DB != nil && sc.Keys.DB.Pubkey != "" {
-				dbPubkey = sc.Keys.DB.Pubkey
-			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return "", "", "", fmt.Errorf("inspect sbctl config %s: %w", c.SBCTLConf, statErr)
+			return "", "", fmt.Errorf("inspect sbctl config %s: %w", c.SBCTLConf, statErr)
 		} else if c.SBCTLLegacyDir != "" {
 			if info, legacyErr := os.Stat(c.SBCTLLegacyDir); legacyErr == nil && info.IsDir() {
 				if keysDir == "" {
@@ -514,7 +502,7 @@ func resolveSBCTLConfig(c *Config) (keysDir, filesJSON, dbPubkey string, err err
 					filesJSON = filepath.Join(c.SBCTLLegacyDir, "files.db")
 				}
 			} else if legacyErr != nil && !errors.Is(legacyErr, os.ErrNotExist) {
-				return "", "", "", fmt.Errorf("inspect legacy sbctl directory %s: %w", c.SBCTLLegacyDir, legacyErr)
+				return "", "", fmt.Errorf("inspect legacy sbctl directory %s: %w", c.SBCTLLegacyDir, legacyErr)
 			}
 		}
 	}
@@ -524,15 +512,7 @@ func resolveSBCTLConfig(c *Config) (keysDir, filesJSON, dbPubkey string, err err
 	if filesJSON == "" {
 		filesJSON = defaultSBCTLFilesJSON
 	}
-	if dbPubkey == "" {
-		dbPubkey = filepath.Join(keysDir, "db", "db.pem")
-	}
-	return keysDir, filesJSON, dbPubkey, nil
-}
-
-func resolveSBCTLPaths(c *Config) (keysDir, filesJSON string, err error) {
-	keysDir, filesJSON, _, err = resolveSBCTLConfig(c)
-	return keysDir, filesJSON, err
+	return keysDir, filesJSON, nil
 }
 
 func fallbackLoaderIsOurs(path string) (bool, error) {
