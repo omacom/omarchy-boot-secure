@@ -302,18 +302,22 @@ func isAppleMac(c *Config) bool {
 }
 
 type dkmsSwap struct {
-	install   []string
-	remove    bool
-	onAArch64 bool
+	install        []string
+	remove         bool
+	onAArch64      bool
+	soleKernelOnly bool
 }
 
 // dkmsPrebuiltSwaps maps *-dkms packages to the signed prebuilt packages built
 // for linux-omarchy in omacom/omarchy-pkgs. Entries with remove=true do not
 // declare conflicts=(<dkms-pkg>), so the DKMS package must be removed after
-// installing the prebuilt module.
+// installing the prebuilt module. Entries with soleKernelOnly=true are loaded
+// early in shared mkinitcpio config (/etc/mkinitcpio.conf.d/nvidia.conf), so
+// replacing them only for linux-omarchy breaks initramfs rebuilds for other
+// installed kernels.
 var dkmsPrebuiltSwaps = map[string]dkmsSwap{
-	"nvidia-open-dkms":        {install: []string{"linux-omarchy-nvidia-open"}, onAArch64: true},
-	"nvidia-580xx-dkms":       {install: []string{"linux-omarchy-nvidia-580xx"}},
+	"nvidia-open-dkms":        {install: []string{"linux-omarchy-nvidia-open"}, onAArch64: true, soleKernelOnly: true},
+	"nvidia-580xx-dkms":       {install: []string{"linux-omarchy-nvidia-580xx"}, soleKernelOnly: true},
 	"intel-ipu7-drivers-dkms": {install: []string{"linux-omarchy-ipu7"}, remove: true},
 	"v4l2loopback-dkms":       {install: []string{"linux-omarchy-v4l2loopback"}, remove: true, onAArch64: true},
 	"openrazer-driver-dkms":   {install: []string{"linux-omarchy-openrazer", "openrazer-driver"}},
@@ -348,10 +352,20 @@ func linuxOmarchyKernels(c *Config) (hasOmarchy, hasOther bool) {
 }
 
 func dkmsSwapHint(c *Config, dkmsPkgs []string) string {
+	if len(dkmsPkgs) == 0 {
+		return ""
+	}
+	hasOmarchy, hasOther := linuxOmarchyKernels(c)
+	if !hasOmarchy {
+		return ""
+	}
 	var from, install, remove []string
 	for _, pkg := range dkmsPkgs {
 		swap, ok := dkmsPrebuiltSwaps[pkg]
 		if !ok {
+			continue
+		}
+		if hasOther && swap.soleKernelOnly {
 			continue
 		}
 		if c.Arch != ArchX86_64 && (c.Arch != ArchAArch64 || !swap.onAArch64) {
@@ -364,10 +378,6 @@ func dkmsSwapHint(c *Config, dkmsPkgs []string) string {
 		}
 	}
 	if len(from) == 0 {
-		return ""
-	}
-	hasOmarchy, hasOther := linuxOmarchyKernels(c)
-	if !hasOmarchy {
 		return ""
 	}
 	cmd := "sudo pacman -S " + strings.Join(install, " ")

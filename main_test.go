@@ -3005,20 +3005,20 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace xpadneo-dkms with: sudo pacman -S linux-omarchy-xpadneo xpadneo\n",
 			},
 			{
-				name: "arch_linux_with_nvidia_open",
-				mutate: func(h *testHarness) {
-					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
-					h.pacmanOut = "linux\nlinux-omarchy\nnvidia-open-dkms\n"
-				},
-				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace nvidia-open-dkms with: sudo pacman -S linux-omarchy-nvidia-open\n",
-			},
-			{
 				name: "arch_linux_with_v4l2loopback_and_openrazer",
 				mutate: func(h *testHarness) {
 					writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-arch1-2", "pkgbase"), []byte("linux\n"), 0o644)
 					h.pacmanOut = "linux\nlinux-omarchy\nv4l2loopback-dkms\nopenrazer-driver-dkms\n"
 				},
 				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace openrazer-driver-dkms, v4l2loopback-dkms with: sudo pacman -S linux-omarchy-openrazer openrazer-driver linux-omarchy-v4l2loopback && sudo pacman -Rns v4l2loopback-dkms\n",
+			},
+			{
+				name: "arch_linux_with_nvidia_and_xpadneo_hints_only_xpadneo",
+				mutate: func(h *testHarness) {
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nnvidia-open-dkms\nxpadneo-dkms\n"
+				},
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace xpadneo-dkms with: sudo pacman -S linux-omarchy-xpadneo xpadneo\n",
 			},
 			{
 				name: "symlinked_second_kernel",
@@ -3028,17 +3028,17 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 					if err := os.Symlink(extDir, filepath.Join(h.cfg.ModulesDir, "6.12.1-lts")); err != nil {
 						t.Fatal(err)
 					}
-					h.pacmanOut = "linux-omarchy\nlinux-lts\nnvidia-580xx-dkms\n"
+					h.pacmanOut = "linux-omarchy\nlinux-lts\nintel-ipu7-drivers-dkms\n"
 				},
-				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace nvidia-580xx-dkms with: sudo pacman -S linux-omarchy-nvidia-580xx\n",
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace intel-ipu7-drivers-dkms with: sudo pacman -S linux-omarchy-ipu7 && sudo pacman -Rns intel-ipu7-drivers-dkms\n",
 			},
 			{
 				name: "unknown_kernel_with_modules_builtin_no_pkgbase",
 				mutate: func(h *testHarness) {
 					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-custom", "modules.builtin"), []byte("kernel/foo.ko\n"), 0o644)
-					h.pacmanOut = "linux-omarchy\nnvidia-580xx-dkms\n"
+					h.pacmanOut = "linux-omarchy\nxpadneo-dkms\n"
 				},
-				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace nvidia-580xx-dkms with: sudo pacman -S linux-omarchy-nvidia-580xx\n",
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace xpadneo-dkms with: sudo pacman -S linux-omarchy-xpadneo xpadneo\n",
 			},
 			{
 				name: "aarch64_supported_package",
@@ -3118,11 +3118,33 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 				},
 			},
 			{
+				name: "multi_kernel_nvidia_open",
+				mutate: func(h *testHarness) {
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nnvidia-open-dkms\n"
+				},
+			},
+			{
+				name: "multi_kernel_nvidia_580xx",
+				mutate: func(h *testHarness) {
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-lts", "pkgbase"), []byte("linux-lts\n"), 0o644)
+					h.pacmanOut = "linux-omarchy\nlinux-lts\nnvidia-580xx-dkms\n"
+				},
+			},
+			{
 				name: "aarch64_multi_kernel_unsupported_package",
 				mutate: func(h *testHarness) {
 					h.cfg.Arch = ArchAArch64
 					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
 					h.pacmanOut = "linux\nlinux-omarchy\nopenrazer-driver-dkms\n"
+				},
+			},
+			{
+				name: "aarch64_multi_kernel_nvidia_open",
+				mutate: func(h *testHarness) {
+					h.cfg.Arch = ArchAArch64
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nnvidia-open-dkms\n"
 				},
 			},
 		}
