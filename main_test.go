@@ -2952,14 +2952,14 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 				if rc := run([]string{"--check"}, h.cfg); rc == 0 {
 					t.Fatalf("expected --check failure for %s", pkg)
 				}
-				if got := h.stderr.String(); strings.Contains(got, "Replace ") {
+				if got := h.stderr.String(); strings.Contains(got, "Replace ") || strings.Contains(got, "For linux-omarchy") || strings.Contains(got, "sudo pacman") {
 					t.Fatalf("aarch64 must not suggest x86_64-only swap for %s, got:\n%s", pkg, got)
 				}
 			})
 		}
 	})
 
-	t.Run("check_hardware_emits_and_respects_sole_kernel", func(t *testing.T) {
+	t.Run("check_hardware_single_and_multi_kernel_hints", func(t *testing.T) {
 		t.Run("single_kernel_emits_hint", func(t *testing.T) {
 			h := newTestHarness(t)
 			h.cfg.Euid = func() int { return 1000 }
@@ -2974,7 +2974,7 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 			}
 		})
 
-		t.Run("multi_kernel_omits_hint", func(t *testing.T) {
+		t.Run("multi_kernel_emits_hint_with_caveat", func(t *testing.T) {
 			h := newTestHarness(t)
 			h.cfg.Euid = func() int { return 1000 }
 			h.backend = "limine"
@@ -2983,10 +2983,86 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 			if rc := run([]string{"--check-hardware"}, h.cfg); rc == 0 {
 				t.Fatalf("expected --check-hardware failure")
 			}
-			if got := h.stderr.String(); strings.Contains(got, "Replace ") || strings.Contains(got, "sudo pacman") {
-				t.Fatalf("multi-kernel --check-hardware must not print swap hint, got:\n%s", got)
+			want := "For linux-omarchy (other installed kernels will not have those DKMS modules), replace v4l2loopback-dkms with: sudo pacman -S linux-omarchy-v4l2loopback && sudo pacman -Rns v4l2loopback-dkms\n"
+			if got := h.stderr.String(); !strings.Contains(got, want) {
+				t.Fatalf("stderr:\n%s\ndoes not contain:\n%s", got, want)
 			}
 		})
+	})
+
+	t.Run("multi_kernel_with_linux_omarchy", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(h *testHarness)
+			want   string
+		}{
+			{
+				name: "arch_linux_with_xpadneo",
+				mutate: func(h *testHarness) {
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nxpadneo-dkms\n"
+				},
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace xpadneo-dkms with: sudo pacman -S linux-omarchy-xpadneo xpadneo\n",
+			},
+			{
+				name: "arch_linux_with_nvidia_open",
+				mutate: func(h *testHarness) {
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nnvidia-open-dkms\n"
+				},
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace nvidia-open-dkms with: sudo pacman -S linux-omarchy-nvidia-open\n",
+			},
+			{
+				name: "arch_linux_with_v4l2loopback_and_openrazer",
+				mutate: func(h *testHarness) {
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-arch1-2", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nv4l2loopback-dkms\nopenrazer-driver-dkms\n"
+				},
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace openrazer-driver-dkms, v4l2loopback-dkms with: sudo pacman -S linux-omarchy-openrazer openrazer-driver linux-omarchy-v4l2loopback && sudo pacman -Rns v4l2loopback-dkms\n",
+			},
+			{
+				name: "symlinked_second_kernel",
+				mutate: func(h *testHarness) {
+					extDir := filepath.Join(h.root, "ext-kernel")
+					writeFile(t, filepath.Join(extDir, "pkgbase"), []byte("linux-lts\n"), 0o644)
+					if err := os.Symlink(extDir, filepath.Join(h.cfg.ModulesDir, "6.12.1-lts")); err != nil {
+						t.Fatal(err)
+					}
+					h.pacmanOut = "linux-omarchy\nlinux-lts\nnvidia-580xx-dkms\n"
+				},
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace nvidia-580xx-dkms with: sudo pacman -S linux-omarchy-nvidia-580xx\n",
+			},
+			{
+				name: "unknown_kernel_with_modules_builtin_no_pkgbase",
+				mutate: func(h *testHarness) {
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-custom", "modules.builtin"), []byte("kernel/foo.ko\n"), 0o644)
+					h.pacmanOut = "linux-omarchy\nnvidia-580xx-dkms\n"
+				},
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace nvidia-580xx-dkms with: sudo pacman -S linux-omarchy-nvidia-580xx\n",
+			},
+			{
+				name: "aarch64_supported_package",
+				mutate: func(h *testHarness) {
+					h.cfg.Arch = ArchAArch64
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nxpadneo-dkms\n"
+				},
+				want: "For linux-omarchy (other installed kernels will not have those DKMS modules), replace xpadneo-dkms with: sudo pacman -S linux-omarchy-xpadneo xpadneo\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newTestHarness(t)
+				tc.mutate(h)
+				if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+					t.Fatalf("expected --check failure for %s", tc.name)
+				}
+				if got := h.stderr.String(); !strings.Contains(got, tc.want) {
+					t.Fatalf("stderr:\n%s\ndoes not contain:\n%s", got, tc.want)
+				}
+			})
+		}
 	})
 
 	t.Run("no_hint_when_unsafe_or_unknown", func(t *testing.T) {
@@ -3015,13 +3091,6 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 				},
 			},
 			{
-				name: "multi_kernel_machine",
-				mutate: func(h *testHarness) {
-					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-lts", "pkgbase"), []byte("linux-lts\n"), 0o644)
-					h.pacmanOut = "linux-omarchy\nlinux-lts\nnvidia-580xx-dkms\n"
-				},
-			},
-			{
 				name: "non_linux_omarchy_kernel",
 				mutate: func(h *testHarness) {
 					writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy", "pkgbase"), []byte("linux-omarchy-eevdf\n"), 0o644)
@@ -3029,21 +3098,31 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 				},
 			},
 			{
-				name: "symlinked_second_kernel",
+				name: "arch_linux_only_no_linux_omarchy",
 				mutate: func(h *testHarness) {
-					extDir := filepath.Join(h.root, "ext-kernel")
-					writeFile(t, filepath.Join(extDir, "pkgbase"), []byte("linux-lts\n"), 0o644)
-					if err := os.Symlink(extDir, filepath.Join(h.cfg.ModulesDir, "6.12.1-lts")); err != nil {
+					if err := os.RemoveAll(filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy")); err != nil {
 						t.Fatal(err)
 					}
-					h.pacmanOut = "linux-omarchy\nlinux-lts\nnvidia-580xx-dkms\n"
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nxpadneo-dkms\n"
 				},
 			},
 			{
-				name: "unknown_kernel_with_modules_builtin_no_pkgbase",
+				name: "custom_kernel_only_no_linux_omarchy",
 				mutate: func(h *testHarness) {
+					if err := os.RemoveAll(filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy")); err != nil {
+						t.Fatal(err)
+					}
 					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-custom", "modules.builtin"), []byte("kernel/foo.ko\n"), 0o644)
-					h.pacmanOut = "linux-omarchy\nnvidia-580xx-dkms\n"
+					h.pacmanOut = "nvidia-580xx-dkms\n"
+				},
+			},
+			{
+				name: "aarch64_multi_kernel_unsupported_package",
+				mutate: func(h *testHarness) {
+					h.cfg.Arch = ArchAArch64
+					writeFile(t, filepath.Join(h.cfg.ModulesDir, "6.12.1-arch1-1", "pkgbase"), []byte("linux\n"), 0o644)
+					h.pacmanOut = "linux\nlinux-omarchy\nopenrazer-driver-dkms\n"
 				},
 			},
 		}
@@ -3055,7 +3134,7 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 				if rc := run([]string{"--check"}, h.cfg); rc == 0 {
 					t.Fatalf("expected --check failure for %s", tc.name)
 				}
-				if got := h.stderr.String(); strings.Contains(got, "Replace ") || strings.Contains(got, "sudo pacman") {
+				if got := h.stderr.String(); strings.Contains(got, "Replace ") || strings.Contains(got, "For linux-omarchy") || strings.Contains(got, "sudo pacman") {
 					t.Fatalf("%s must not print a swap hint, got:\n%s", tc.name, got)
 				}
 			})

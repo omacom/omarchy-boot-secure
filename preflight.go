@@ -320,12 +320,11 @@ var dkmsPrebuiltSwaps = map[string]dkmsSwap{
 	"xpadneo-dkms":            {install: []string{"linux-omarchy-xpadneo", "xpadneo"}, onAArch64: true},
 }
 
-func soleLinuxOmarchyKernel(c *Config) bool {
+func linuxOmarchyKernels(c *Config) (hasOmarchy, hasOther bool) {
 	entries, err := os.ReadDir(c.ModulesDir)
 	if err != nil {
-		return false
+		return false, false
 	}
-	found := false
 	for _, e := range entries {
 		modDir := filepath.Join(c.ModulesDir, e.Name())
 		info, err := os.Stat(modDir)
@@ -335,16 +334,17 @@ func soleLinuxOmarchyKernel(c *Config) bool {
 		pkgbase := readTrimmed(filepath.Join(modDir, "pkgbase"))
 		if pkgbase == "" {
 			if _, err := os.Stat(filepath.Join(modDir, "modules.builtin")); err == nil {
-				return false
+				hasOther = true
 			}
 			continue
 		}
-		if pkgbase != "linux-omarchy" {
-			return false
+		if pkgbase == "linux-omarchy" {
+			hasOmarchy = true
+		} else {
+			hasOther = true
 		}
-		found = true
 	}
-	return found
+	return hasOmarchy, hasOther
 }
 
 func dkmsSwapHint(c *Config, dkmsPkgs []string) string {
@@ -363,12 +363,19 @@ func dkmsSwapHint(c *Config, dkmsPkgs []string) string {
 			remove = append(remove, pkg)
 		}
 	}
-	if len(from) == 0 || !soleLinuxOmarchyKernel(c) {
+	if len(from) == 0 {
+		return ""
+	}
+	hasOmarchy, hasOther := linuxOmarchyKernels(c)
+	if !hasOmarchy {
 		return ""
 	}
 	cmd := "sudo pacman -S " + strings.Join(install, " ")
 	if len(remove) > 0 {
 		cmd += " && sudo pacman -Rns " + strings.Join(remove, " ")
+	}
+	if hasOther {
+		return " For linux-omarchy (other installed kernels will not have those DKMS modules), replace " + strings.Join(from, ", ") + " with: " + cmd
 	}
 	return " Replace " + strings.Join(from, ", ") + " with: " + cmd
 }
