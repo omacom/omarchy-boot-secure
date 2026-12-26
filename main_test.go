@@ -3094,3 +3094,189 @@ func TestPreflightDKMSSwapHints(t *testing.T) {
 		}
 	})
 }
+
+func addIOMMUPCIDevice(t *testing.T, sysDir, bdf, vendor, device, class, driver string) {
+	t.Helper()
+	pciDir := filepath.Join(sysDir, "devices", "pci0000:00", bdf)
+	writeFile(t, filepath.Join(pciDir, "vendor"), []byte(vendor+"\n"), 0o644)
+	if device != "" {
+		writeFile(t, filepath.Join(pciDir, "device"), []byte(device+"\n"), 0o644)
+	}
+	writeFile(t, filepath.Join(pciDir, "class"), []byte(class+"\n"), 0o644)
+	if driver != "" {
+		if err := os.Symlink("../../../../bus/pci/drivers/"+driver, filepath.Join(pciDir, "driver")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	devsDir := filepath.Join(sysDir, "kernel", "iommu_groups", "1", "devices")
+	if err := os.MkdirAll(devsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../../devices/pci0000:00/"+bdf, filepath.Join(devsDir, bdf)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStatusIOMMUIdentityGroups(t *testing.T) {
+	passCases := []struct {
+		name     string
+		setup    func(*testHarness)
+		wantLine string
+	}{
+		{
+			name:     "all_dma_passes",
+			setup:    func(*testHarness) {},
+			wantLine: "PASS  IOMMU                  2/2 DMA groups\n",
+		},
+		{
+			name: "amd_gpu_passes",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:65:00.0", "0x1002", "0x15bf", "0x030000", "amdgpu")
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+		{
+			name: "intel_igpu_passes",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:00:02.0", "0x8086", "0xa7a0", "0x030000", "i915")
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+		{
+			name: "amd_pcie_dummy_passes",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:11:00.0", "0x1022", "0x145a", "0x130000", "")
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+		{
+			name: "amd_npu_class_passes",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:66:00.1", "0x1022", "0x1502", "0x118000", "")
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+		{
+			name: "amd_npu_driver_passes",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:66:00.1", "0x1022", "0x17f0", "0x120000", "amdxdna")
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+		{
+			name: "direct_relaxable_reserved_region_passes",
+			setup: func(h *testHarness) {
+				grp := filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1")
+				writeFile(t, filepath.Join(grp, "type"), []byte("identity\n"), 0o644)
+				writeFile(t, filepath.Join(grp, "reserved_regions"), []byte("0x00000000fee00000 0x00000000feefffff msi\n0x000000003e000000 0x000000003fffffff direct-relaxable\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:00:14.0", "0x8086", "0x51ed", "0x0c0330", "xhci_hcd")
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+		{
+			name: "non_pci_platform_device_passes",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				platDir := filepath.Join(h.cfg.SysDir, "devices", "platform", "ACPI0004:00")
+				writeFile(t, filepath.Join(platDir, "uevent"), []byte("DRIVER=acpi\n"), 0o644)
+				devsDir := filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "devices")
+				if err := os.MkdirAll(devsDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../../../../devices/platform/ACPI0004:00", filepath.Join(devsDir, "ACPI0004:00")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+		{
+			name: "direct_reserved_region_passes",
+			setup: func(h *testHarness) {
+				grp := filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1")
+				writeFile(t, filepath.Join(grp, "type"), []byte("identity\n"), 0o644)
+				writeFile(t, filepath.Join(grp, "reserved_regions"), []byte("0x000000003e000000 0x000000003fffffff direct\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:00:14.0", "0x8086", "0x51ed", "0x0c0330", "xhci_hcd")
+			},
+			wantLine: "PASS  IOMMU                  1/2 DMA groups (1 identity)\n",
+		},
+	}
+
+	for _, tc := range passCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makePassingStatus(t)
+			tc.setup(h)
+			if rc := run([]string{"status"}, h.cfg); rc != 0 {
+				t.Fatalf("expected status pass, got %d:\n%s", rc, h.stdout.String())
+			}
+			if !strings.Contains(h.stdout.String(), tc.wantLine) {
+				t.Fatalf("expected %q in output:\n%s", tc.wantLine, h.stdout.String())
+			}
+		})
+	}
+
+	failCases := []struct {
+		name    string
+		setup   func(*testHarness)
+		wantSub string
+		forbid  string
+	}{
+		{
+			name: "unexpected_pci_nic_with_msi_region_fails",
+			setup: func(h *testHarness) {
+				grp := filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1")
+				writeFile(t, filepath.Join(grp, "type"), []byte("identity\n"), 0o644)
+				writeFile(t, filepath.Join(grp, "reserved_regions"), []byte("0x00000000fee00000 0x00000000feefffff msi\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:02:00.0", "0x8086", "0x15f3", "0x020000", "igc")
+			},
+			wantSub: "FAIL  IOMMU                  1/2 DMA groups (1 identity); bypassed: 0000:02:00.0 8086:15f3",
+		},
+		{
+			name: "unexpected_pci_nvme_fails",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:03:00.0", "0x144d", "0xa80a", "0x010802", "nvme")
+			},
+			wantSub: "FAIL  IOMMU                  1/2 DMA groups (1 identity); bypassed: 0000:03:00.0 144d:a80a",
+		},
+		{
+			name: "mixed_gpu_and_nic_group_fails_naming_nic",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:01:00.0", "0x1002", "0x73df", "0x030000", "amdgpu")
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:02:00.0", "0x8086", "0x15f3", "0x020000", "igc")
+			},
+			wantSub: "FAIL  IOMMU                  1/2 DMA groups (1 identity); bypassed: 0000:02:00.0 8086:15f3",
+			forbid:  "0000:01:00.0",
+		},
+		{
+			name: "non_amd_signal_controller_fails",
+			setup: func(h *testHarness) {
+				writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+				addIOMMUPCIDevice(t, h.cfg.SysDir, "0000:00:04.0", "0x8086", "0x461d", "0x118000", "proc_thermal")
+			},
+			wantSub: "FAIL  IOMMU                  1/2 DMA groups (1 identity); bypassed: 0000:00:04.0 8086:461d",
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makePassingStatus(t)
+			tc.setup(h)
+			if rc := run([]string{"status"}, h.cfg); rc == 0 {
+				t.Fatalf("expected status fail, got 0:\n%s", h.stdout.String())
+			}
+			out := h.stdout.String()
+			if !strings.Contains(out, tc.wantSub) {
+				t.Fatalf("expected %q in output:\n%s", tc.wantSub, out)
+			}
+			if tc.forbid != "" && strings.Contains(out, tc.forbid) {
+				t.Fatalf("did not expect %q in output:\n%s", tc.forbid, out)
+			}
+		})
+	}
+}
