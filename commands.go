@@ -424,6 +424,51 @@ func iommuPassthroughOff(tokens []string) bool {
 	return off
 }
 
+// identityGroupBypassedDevices returns PCI devices in an identity IOMMU group
+// that lack a firmware direct reserved region and are not known kernel-default
+// identity exceptions (display controllers, AMD PCIe dummy functions, AMD NPUs).
+func identityGroupBypassedDevices(groupDir string) []string {
+	for line := range strings.SplitSeq(readTrimmed(filepath.Join(groupDir, "reserved_regions")), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && (fields[2] == "direct" || fields[2] == "direct-relaxable") {
+			return nil
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(groupDir, "devices"))
+	if err != nil {
+		return nil
+	}
+	var bypassed []string
+	for _, e := range entries {
+		devDir := filepath.Join(groupDir, "devices", e.Name())
+		vendor := strings.ToLower(readTrimmed(filepath.Join(devDir, "vendor")))
+		class := strings.ToLower(readTrimmed(filepath.Join(devDir, "class")))
+		if vendor == "" || class == "" || allowedIdentityPCIDevice(devDir, vendor, class) {
+			continue
+		}
+		id := e.Name() + " " + strings.TrimPrefix(vendor, "0x")
+		if dev := strings.ToLower(readTrimmed(filepath.Join(devDir, "device"))); dev != "" {
+			id += ":" + strings.TrimPrefix(dev, "0x")
+		}
+		bypassed = append(bypassed, id)
+	}
+	return bypassed
+}
+
+func allowedIdentityPCIDevice(devDir, vendor, class string) bool {
+	if strings.HasPrefix(class, "0x03") {
+		return true
+	}
+	if vendor != "0x1022" {
+		return false
+	}
+	if strings.HasPrefix(class, "0x1300") || strings.HasPrefix(class, "0x1180") {
+		return true
+	}
+	target, err := os.Readlink(filepath.Join(devDir, "driver"))
+	return err == nil && filepath.Base(target) == "amdxdna"
+}
+
 func cmdStatus(c *Config) error {
 	failed := false
 	check := func(ok bool, label, detail string) {
@@ -499,6 +544,7 @@ func cmdStatus(c *Config) error {
 	// 6. IOMMU
 	cmdlineTokens := splitKernelCmdline(readTrimmed(c.ProcCmdline))
 	iommuCnt, dmaCnt, identityCnt, otherCnt := 0, 0, 0, 0
+	var bypassedDevs []string
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
 	if entries, err := os.ReadDir(groupsDir); err == nil {
 		for _, e := range entries {
@@ -506,11 +552,13 @@ func cmdStatus(c *Config) error {
 				continue
 			}
 			iommuCnt++
-			switch readTrimmed(filepath.Join(groupsDir, e.Name(), "type")) {
+			groupDir := filepath.Join(groupsDir, e.Name())
+			switch readTrimmed(filepath.Join(groupDir, "type")) {
 			case "DMA", "DMA-FQ":
 				dmaCnt++
 			case "identity":
 				identityCnt++
+				bypassedDevs = append(bypassedDevs, identityGroupBypassedDevices(groupDir)...)
 			default:
 				otherCnt++
 			}
@@ -521,10 +569,14 @@ func cmdStatus(c *Config) error {
 	if identityCnt > 0 {
 		iommuDetail = fmt.Sprintf("%d/%d DMA groups (%d identity)", dmaCnt, iommuCnt, identityCnt)
 	}
+	if len(bypassedDevs) > 0 {
+		slices.Sort(bypassedDevs)
+		iommuDetail += "; bypassed: " + strings.Join(bypassedDevs, ", ")
+	}
 	if !ptOff {
 		iommuDetail += "; iommu.passthrough=0 missing or overridden"
 	}
-	check(iommuCnt > 0 && dmaCnt > 0 && otherCnt == 0 && ptOff, "IOMMU", iommuDetail)
+	check(iommuCnt > 0 && dmaCnt > 0 && otherCnt == 0 && len(bypassedDevs) == 0 && ptOff, "IOMMU", iommuDetail)
 
 	// 7. lockdown
 	lockdownVal := readTrimmed(filepath.Join(c.SysDir, "kernel", "security", "lockdown"))
