@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"crypto/sha1" //nolint:gosec // TCG 1.2 and SHA-1-only TPM 2.0 event logs carry SHA-1 PCR digests
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 )
 
 const (
@@ -21,6 +25,8 @@ const (
 	tcgSpecIDEvent00Signature = "Spec ID Event00\x00"
 	tcgSpecIDEvent02Signature = "Spec ID Event02\x00"
 	tcgSpecIDEvent03Signature = "Spec ID Event03\x00"
+	msOptionROMUEFICA2023CN   = "Microsoft Option ROM UEFI CA 2023"
+	sbctlDefaultDBCN          = "Database Key"
 )
 
 // EFI_IMAGE_SECURITY_DATABASE_GUID = d719b2cb-3d3a-4596-a3bc-dad00e67656f in UEFI wire order.
@@ -282,9 +288,122 @@ func parseTPM2PCR7DBAuthorities(raw []byte) ([][]byte, error) {
 	return certs, nil
 }
 
-// checkPCR7Authority reads the kernel TPM event log and checks whether
-// firmware recorded an EV_EFI_VARIABLE_AUTHORITY measurement in PCR 7 showing
-// that caDER from db verified a booted image.
+func isAllowedMicrosoftPCR7CA(cn string) bool {
+	switch cn {
+	case "Microsoft Corporation UEFI CA 2011",
+		"Microsoft UEFI CA 2023",
+		"Microsoft Windows Production PCA 2011",
+		"Windows UEFI CA 2023":
+		return true
+	default:
+		return false
+	}
+}
+
+func appendUnique(dst []string, val string) []string {
+	if slices.Contains(dst, val) {
+		return dst
+	}
+	return append(dst, val)
+}
+
+func describePCR7Authority(cert []byte) (cn, label string) {
+	sum := sha256.Sum256(cert)
+	parsed, err := x509.ParseCertificate(cert)
+	if err != nil {
+		return "", fmt.Sprintf("non-X.509/hash entry (sha256:%x)", sum[:6])
+	}
+	cn = strings.TrimSpace(parsed.Subject.CommonName)
+	if cn == "" {
+		return "", fmt.Sprintf("cert (sha256:%x)", sum[:6])
+	}
+	return cn, cn
+}
+
+func localSBCTLDBCert(c *Config) []byte {
+	keysDir, _, err := resolveSBCTLPaths(c)
+	if err != nil {
+		return nil
+	}
+	pemBytes, err := readSystemFile(filepath.Join(keysDir, "db", "db.pem"))
+	if err != nil {
+		return nil
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 {
+		return nil
+	}
+	return block.Bytes
+}
+
+func evaluatePCR7Authorities(certs [][]byte, caDER, localSBCTLDBDER []byte) (bool, string) {
+	if len(certs) == 0 {
+		return false, "no PCR 7 db authority events; cannot confirm firmware verified boot images (on MSI boards, set Secure Boot Preset to Maximum Security or Image Execution Policy to Deny Execute)"
+	}
+
+	var hasOmarchy bool
+	var other [][]byte
+	seen := make(map[[sha256.Size]byte]struct{}, len(certs))
+	for _, cert := range certs {
+		if bytes.Equal(cert, caDER) {
+			hasOmarchy = true
+			continue
+		}
+		sum := sha256.Sum256(cert)
+		if _, dup := seen[sum]; dup {
+			continue
+		}
+		seen[sum] = struct{}{}
+		other = append(other, cert)
+	}
+
+	if !hasOmarchy {
+		labels := make([]string, 0, len(other))
+		for _, cert := range other {
+			_, label := describePCR7Authority(cert)
+			labels = appendUnique(labels, label)
+		}
+		return false, fmt.Sprintf("%d PCR 7 db authority event(s), none matched Omarchy CA (%s)", len(certs), strings.Join(labels, ", "))
+	}
+
+	var rejected []string
+	var extra []string
+	for _, cert := range other {
+		cn, label := describePCR7Authority(cert)
+		switch {
+		case len(localSBCTLDBDER) > 0 && bytes.Equal(cert, localSBCTLDBDER):
+			msg := "local sbctl db key"
+			if cn != "" {
+				msg += " (" + cn + ")"
+			}
+			rejected = appendUnique(rejected, msg)
+		case cn == sbctlDefaultDBCN:
+			rejected = appendUnique(rejected, "local sbctl db key ("+sbctlDefaultDBCN+")")
+		case cn == msOptionROMUEFICA2023CN:
+			rejected = appendUnique(rejected, msOptionROMUEFICA2023CN+" (rejected by Easy Anti-Cheat; typically an add-in NIC or GPU Option ROM)")
+		case isAllowedMicrosoftPCR7CA(cn):
+			// Standard Microsoft UEFI CAs (GPU Option ROMs, Windows) are normal.
+		default:
+			extra = appendUnique(extra, label)
+		}
+	}
+
+	if len(rejected) > 0 {
+		detail := "Omarchy CA verified, but PCR 7 also saw " + strings.Join(rejected, "; ")
+		if len(extra) > 0 {
+			detail += "; also saw: " + strings.Join(extra, ", ")
+		}
+		return false, detail
+	}
+	if len(extra) > 0 {
+		return true, "Omarchy CA verified by firmware (also saw: " + strings.Join(extra, ", ") + ")"
+	}
+	return true, "Omarchy CA verified by firmware"
+}
+
+// checkPCR7Authority reads the kernel TPM event log and inspects all PCR 7
+// EV_EFI_VARIABLE_AUTHORITY measurements for db, requiring caDER and flagging
+// incompatible or unexpected extra authorities.
 func checkPCR7Authority(c *Config, caDER []byte) (bool, string) {
 	logPath := filepath.Join(c.SysDir, "kernel", "security", "tpm0", "binary_bios_measurements")
 	raw, err := readSystemFile(logPath)
@@ -301,13 +420,9 @@ func checkPCR7Authority(c *Config, caDER []byte) (bool, string) {
 	if err != nil {
 		return false, err.Error()
 	}
-	for _, cert := range certs {
-		if bytes.Equal(cert, caDER) {
-			return true, "Omarchy CA verified by firmware"
-		}
+	var localDBDER []byte
+	if slices.ContainsFunc(certs, func(cert []byte) bool { return !bytes.Equal(cert, caDER) }) {
+		localDBDER = localSBCTLDBCert(c)
 	}
-	if len(certs) == 0 {
-		return false, "no PCR 7 db authority events; cannot confirm firmware verified boot images (on MSI boards, set Secure Boot Preset to Maximum Security or Image Execution Policy to Deny Execute)"
-	}
-	return false, fmt.Sprintf("%d PCR 7 db authority event(s), none matched Omarchy CA", len(certs))
+	return evaluatePCR7Authorities(certs, caDER, localDBDER)
 }
