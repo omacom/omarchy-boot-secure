@@ -373,16 +373,30 @@ func dkmsSwapHint(c *Config, dkmsPkgs []string) string {
 	return " Replace " + strings.Join(from, ", ") + " with: " + cmd
 }
 
+// signedLinuxOmarchyKernelPkgbase reports whether pkgbase is one of the
+// Omarchy-signed kernels that enforces integrity lockdown for modules. The
+// unsigned platform kernels (linux-omarchy-cix, linux-t2, linux-aurora) are
+// intentionally excluded.
+func signedLinuxOmarchyKernelPkgbase(pkgbase string) bool {
+	switch pkgbase {
+	case "linux-omarchy", "linux-omarchy-eevdf", "linux-omarchy-muqss", "linux-omarchy-aarch64":
+		return true
+	default:
+		return false
+	}
+}
+
 // linuxOmarchyReleases returns the installed /usr/lib/modules tree names whose
-// pkgbase is linux-omarchy, plus every recognized kernel tree. All
-// linux-omarchy trees are included, not just the running kernel, because a
-// pending kernel update can load its DKMS modules on the next boot.
-func linuxOmarchyReleases(c *Config) (omarchy, all map[string]struct{}, ok bool) {
+// pkgbase is one of the signed Omarchy kernels, mapped to that pkgbase, plus
+// every recognized kernel tree. All signed trees are included, not just the
+// running kernel, because a pending kernel update can load its DKMS modules on
+// the next boot.
+func linuxOmarchyReleases(c *Config) (omarchy map[string]string, all map[string]struct{}, ok bool) {
 	entries, err := os.ReadDir(c.ModulesDir)
 	if err != nil {
 		return nil, nil, false
 	}
-	omarchy = make(map[string]struct{})
+	omarchy = make(map[string]string)
 	all = make(map[string]struct{})
 	for _, e := range entries {
 		modDir := filepath.Join(c.ModulesDir, e.Name())
@@ -397,33 +411,40 @@ func linuxOmarchyReleases(c *Config) (omarchy, all map[string]struct{}, ok bool)
 			}
 		}
 		all[e.Name()] = struct{}{}
-		if pkgbase == "linux-omarchy" {
-			omarchy[e.Name()] = struct{}{}
+		if signedLinuxOmarchyKernelPkgbase(pkgbase) {
+			omarchy[e.Name()] = pkgbase
 		}
 	}
 	return omarchy, all, true
 }
 
-func dkmsSignedReplacementInstalled(c *Config, pkg string, installed map[string]struct{}) bool {
+func dkmsSignedReplacementInstalled(c *Config, pkg string, installed map[string]struct{}, omarchy map[string]string) bool {
 	swap, ok := dkmsPrebuiltSwaps[pkg]
-	if !ok || len(swap.install) == 0 {
+	if !ok || len(swap.install) == 0 || len(omarchy) == 0 {
 		return false
 	}
 	if c.Arch != ArchX86_64 && (c.Arch != ArchAArch64 || !swap.onAArch64) {
 		return false
 	}
+	driver := ""
 	for _, prebuilt := range swap.install {
-		if !strings.HasPrefix(prebuilt, "linux-omarchy-") {
-			continue
-		}
-		if _, ok := installed[prebuilt]; ok {
-			return true
+		if suffix, ok := strings.CutPrefix(prebuilt, "linux-omarchy-"); ok {
+			driver = suffix
+			break
 		}
 	}
-	return false
+	if driver == "" {
+		return false
+	}
+	for _, pkgbase := range omarchy {
+		if _, ok := installed[pkgbase+"-"+driver]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
-func dkmsVersionKernelState(versionDir string, omarchy, all map[string]struct{}) (active, recognized bool, err error) {
+func dkmsVersionKernelState(versionDir string, omarchy map[string]string, all map[string]struct{}) (active, recognized bool, err error) {
 	entries, err := os.ReadDir(versionDir)
 	if err != nil {
 		return false, false, err
@@ -554,7 +575,7 @@ func detectDKMS(c *Config) ([]string, []string, error) {
 				if !strings.HasSuffix(pkg, "-dkms") {
 					continue
 				}
-				if dkmsSignedReplacementInstalled(c, pkg, installed) {
+				if dkmsSignedReplacementInstalled(c, pkg, installed, omarchyReleases) {
 					continue
 				}
 				seen[pkg] = struct{}{}

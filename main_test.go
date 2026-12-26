@@ -834,6 +834,48 @@ func TestPreflightDKMSKernelFiltering(t *testing.T) {
 			t.Fatalf("stderr %q missing malformed DKMS status module", got)
 		}
 	})
+
+	t.Run("signed_variant_status_and_dir_builds_stay_blocked", func(t *testing.T) {
+		for _, mode := range []string{"status", "dir"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newTestHarness(t)
+				writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy-eevdf", "pkgbase"), []byte("linux-omarchy-eevdf\n"), 0o644)
+				if mode == "status" {
+					h.dkmsOut = "v4l2loopback/0.15.4, 7.3.6-6-omarchy-eevdf, x86_64: installed\n"
+				} else {
+					addDKMSBuild(t, h, "v4l2loopback", "0.15.4", "7.3.6-6-omarchy-eevdf")
+				}
+				h.pacmanOut = "linux-omarchy\nlinux-omarchy-eevdf\nlinux-omarchy-v4l2loopback\nlinux-omarchy-eevdf-v4l2loopback\nv4l2loopback-dkms\n"
+				if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+					t.Fatalf("expected --check failure for %s DKMS build on signed variant", mode)
+				}
+				if got := h.stderr.String(); !strings.Contains(got, "Active DKMS modules (v4l2loopback/0.15.4)") {
+					t.Fatalf("stderr %q missing active v4l2loopback build for EEVDF", got)
+				}
+			})
+		}
+	})
+
+	t.Run("signed_variant_requires_its_own_replacement_package", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy-eevdf", "pkgbase"), []byte("linux-omarchy-eevdf\n"), 0o644)
+		h.pacmanOut = "linux-omarchy\nlinux-omarchy-eevdf\nlinux-omarchy-v4l2loopback\nv4l2loopback-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when only base signed replacement is installed")
+		}
+		if got := h.stderr.String(); !strings.Contains(got, "v4l2loopback-dkms") {
+			t.Fatalf("stderr %q missing v4l2loopback-dkms", got)
+		}
+	})
+
+	t.Run("signed_variant_with_all_replacements_passes", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy-eevdf", "pkgbase"), []byte("linux-omarchy-eevdf\n"), 0o644)
+		h.pacmanOut = "linux-omarchy\nlinux-omarchy-eevdf\nlinux-omarchy-v4l2loopback\nlinux-omarchy-eevdf-v4l2loopback\nv4l2loopback-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("expected --check pass with replacements for all signed variants, rc=%d stderr=%s", rc, h.stderr.String())
+		}
+	})
 }
 
 func TestPreflightPackageHintBoundaries(t *testing.T) {
