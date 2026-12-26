@@ -734,6 +734,150 @@ func TestDKMSIgnoresOriginalModuleBackupDir(t *testing.T) {
 	})
 }
 
+func TestPreflightDKMSKernelFiltering(t *testing.T) {
+	addStockKernel := func(t *testing.T, h *testHarness) {
+		t.Helper()
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.11-arch1-2", "pkgbase"), []byte("linux\n"), 0o644)
+	}
+	addDKMSBuild := func(t *testing.T, h *testHarness, module, version, kernel string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(h.cfg.DKMSDir, module, version, kernel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stock_only_builds_pass_when_signed_replacement_installed", func(t *testing.T) {
+		h := newTestHarness(t)
+		addStockKernel(t, h)
+		addDKMSBuild(t, h, "hid-xpadneo", "v0.10.6", "7.3.11-arch1-2")
+		h.dkmsOut = "hid-xpadneo/v0.10.6, 7.3.11-arch1-2, x86_64: installed\n"
+		h.pacmanOut = "linux-omarchy\nlinux\nlinux-omarchy-xpadneo\nxpadneo-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("expected --check pass for stock-only DKMS with signed replacement, rc=%d stderr=%s", rc, h.stderr.String())
+		}
+	})
+
+	t.Run("openrazer_keep_dkms_needs_only_prebuilt_module_package", func(t *testing.T) {
+		h := newTestHarness(t)
+		addStockKernel(t, h)
+		addDKMSBuild(t, h, "openrazer-driver", "3.12.4", "7.3.11-arch1-2")
+		h.dkmsOut = "openrazer-driver/3.12.4, 7.3.11-arch1-2, x86_64: installed\n"
+		h.pacmanOut = "linux-omarchy\nlinux\nlinux-omarchy-openrazer\nopenrazer-driver-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("expected --check pass for keep-DKMS OpenRazer, rc=%d stderr=%s", rc, h.stderr.String())
+		}
+	})
+
+	t.Run("stock_only_build_without_signed_replacement_stays_blocked", func(t *testing.T) {
+		h := newTestHarness(t)
+		addStockKernel(t, h)
+		addDKMSBuild(t, h, "hid-xpadneo", "v0.10.6", "7.3.11-arch1-2")
+		h.dkmsOut = "hid-xpadneo/v0.10.6, 7.3.11-arch1-2, x86_64: installed\n"
+		h.pacmanOut = "linux-omarchy\nlinux\nxpadneo-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure without signed replacement")
+		}
+		if got := h.stderr.String(); !strings.Contains(got, "xpadneo-dkms") {
+			t.Fatalf("stderr %q missing xpadneo-dkms", got)
+		}
+	})
+
+	t.Run("unknown_stock_only_dkms_package_stays_blocked", func(t *testing.T) {
+		h := newTestHarness(t)
+		addStockKernel(t, h)
+		addDKMSBuild(t, h, "gpu-unlock", "2.0.0", "7.3.11-arch1-2")
+		h.dkmsOut = "gpu-unlock/2.0.0, 7.3.11-arch1-2, x86_64: installed\n"
+		h.pacmanOut = "linux-omarchy\nlinux\ngpu-unlock-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure for unknown stock-only DKMS package")
+		}
+		if got := h.stderr.String(); !strings.Contains(got, "gpu-unlock-dkms") {
+			t.Fatalf("stderr %q missing gpu-unlock-dkms", got)
+		}
+	})
+
+	t.Run("omarchy_build_stays_blocked_even_with_signed_replacement", func(t *testing.T) {
+		h := newTestHarness(t)
+		addStockKernel(t, h)
+		addDKMSBuild(t, h, "hid-xpadneo", "v0.10.6", "7.3.6-6-omarchy")
+		h.dkmsOut = "hid-xpadneo/v0.10.6, 7.3.11-arch1-2, x86_64: installed\nhid-xpadneo/v0.10.6, 7.3.6-6-omarchy, x86_64: installed\n"
+		h.pacmanOut = "linux-omarchy\nlinux\nlinux-omarchy-xpadneo\nxpadneo-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure for active linux-omarchy DKMS build")
+		}
+		if got := h.stderr.String(); !strings.Contains(got, "Active DKMS modules (hid-xpadneo/v0.10.6)") {
+			t.Fatalf("stderr %q missing active hid-xpadneo build", got)
+		}
+	})
+
+	t.Run("orphaned_updates_dkms_module_stays_blocked", func(t *testing.T) {
+		h := newTestHarness(t)
+		addStockKernel(t, h)
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy", "updates", "dkms", "hid-xpadneo.ko.zst"), []byte("unsigned"), 0o644)
+		h.pacmanOut = "linux-omarchy\nlinux\nlinux-omarchy-xpadneo\nxpadneo-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure for orphaned updates/dkms module")
+		}
+		if got := h.stderr.String(); !strings.Contains(got, "7.3.6-6-omarchy/updates/dkms/hid-xpadneo.ko.zst") {
+			t.Fatalf("stderr %q missing orphaned updates/dkms module", got)
+		}
+	})
+
+	t.Run("malformed_dkms_status_line_fails_closed", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.dkmsOut = "v4l2loopback/0.15.4, installed\n"
+		h.pacmanOut = "linux-omarchy\nlinux-omarchy-v4l2loopback\nv4l2loopback-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure for malformed DKMS status")
+		}
+		if got := h.stderr.String(); !strings.Contains(got, "v4l2loopback/0.15.4") {
+			t.Fatalf("stderr %q missing malformed DKMS status module", got)
+		}
+	})
+
+	t.Run("signed_variant_status_and_dir_builds_stay_blocked", func(t *testing.T) {
+		for _, mode := range []string{"status", "dir"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newTestHarness(t)
+				writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy-eevdf", "pkgbase"), []byte("linux-omarchy-eevdf\n"), 0o644)
+				if mode == "status" {
+					h.dkmsOut = "v4l2loopback/0.15.4, 7.3.6-6-omarchy-eevdf, x86_64: installed\n"
+				} else {
+					addDKMSBuild(t, h, "v4l2loopback", "0.15.4", "7.3.6-6-omarchy-eevdf")
+				}
+				h.pacmanOut = "linux-omarchy\nlinux-omarchy-eevdf\nlinux-omarchy-v4l2loopback\nlinux-omarchy-eevdf-v4l2loopback\nv4l2loopback-dkms\n"
+				if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+					t.Fatalf("expected --check failure for %s DKMS build on signed variant", mode)
+				}
+				if got := h.stderr.String(); !strings.Contains(got, "Active DKMS modules (v4l2loopback/0.15.4)") {
+					t.Fatalf("stderr %q missing active v4l2loopback build for EEVDF", got)
+				}
+			})
+		}
+	})
+
+	t.Run("signed_variant_requires_its_own_replacement_package", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy-eevdf", "pkgbase"), []byte("linux-omarchy-eevdf\n"), 0o644)
+		h.pacmanOut = "linux-omarchy\nlinux-omarchy-eevdf\nlinux-omarchy-v4l2loopback\nv4l2loopback-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when only base signed replacement is installed")
+		}
+		if got := h.stderr.String(); !strings.Contains(got, "v4l2loopback-dkms") {
+			t.Fatalf("stderr %q missing v4l2loopback-dkms", got)
+		}
+	})
+
+	t.Run("signed_variant_with_all_replacements_passes", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy-eevdf", "pkgbase"), []byte("linux-omarchy-eevdf\n"), 0o644)
+		h.pacmanOut = "linux-omarchy\nlinux-omarchy-eevdf\nlinux-omarchy-v4l2loopback\nlinux-omarchy-eevdf-v4l2loopback\nv4l2loopback-dkms\n"
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("expected --check pass with replacements for all signed variants, rc=%d stderr=%s", rc, h.stderr.String())
+		}
+	})
+}
+
 func TestPreflightPackageHintBoundaries(t *testing.T) {
 	t.Run("missing_omarchy_boot_sync_has_no_pacman_hint", func(t *testing.T) {
 		h := newTestHarness(t)

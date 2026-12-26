@@ -373,7 +373,100 @@ func dkmsSwapHint(c *Config, dkmsPkgs []string) string {
 	return " Replace " + strings.Join(from, ", ") + " with: " + cmd
 }
 
+// signedLinuxOmarchyKernelPkgbase reports whether pkgbase is one of the
+// Omarchy-signed kernels that enforces integrity lockdown for modules. The
+// unsigned platform kernels (linux-omarchy-cix, linux-t2, linux-aurora) are
+// intentionally excluded.
+func signedLinuxOmarchyKernelPkgbase(pkgbase string) bool {
+	switch pkgbase {
+	case "linux-omarchy", "linux-omarchy-eevdf", "linux-omarchy-muqss", "linux-omarchy-aarch64":
+		return true
+	default:
+		return false
+	}
+}
+
+// linuxOmarchyReleases returns the installed /usr/lib/modules tree names whose
+// pkgbase is one of the signed Omarchy kernels, mapped to that pkgbase, plus
+// every recognized kernel tree. All signed trees are included, not just the
+// running kernel, because a pending kernel update can load its DKMS modules on
+// the next boot.
+func linuxOmarchyReleases(c *Config) (omarchy map[string]string, all map[string]struct{}, ok bool) {
+	entries, err := os.ReadDir(c.ModulesDir)
+	if err != nil {
+		return nil, nil, false
+	}
+	omarchy = make(map[string]string)
+	all = make(map[string]struct{})
+	for _, e := range entries {
+		modDir := filepath.Join(c.ModulesDir, e.Name())
+		info, err := os.Stat(modDir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		pkgbase := readTrimmed(filepath.Join(modDir, "pkgbase"))
+		if pkgbase == "" {
+			if _, err := os.Stat(filepath.Join(modDir, "modules.builtin")); err != nil {
+				continue
+			}
+		}
+		all[e.Name()] = struct{}{}
+		if signedLinuxOmarchyKernelPkgbase(pkgbase) {
+			omarchy[e.Name()] = pkgbase
+		}
+	}
+	return omarchy, all, true
+}
+
+func dkmsSignedReplacementInstalled(c *Config, pkg string, installed map[string]struct{}, omarchy map[string]string) bool {
+	swap, ok := dkmsPrebuiltSwaps[pkg]
+	if !ok || len(swap.install) == 0 || len(omarchy) == 0 {
+		return false
+	}
+	if c.Arch != ArchX86_64 && (c.Arch != ArchAArch64 || !swap.onAArch64) {
+		return false
+	}
+	driver := ""
+	for _, prebuilt := range swap.install {
+		if suffix, ok := strings.CutPrefix(prebuilt, "linux-omarchy-"); ok {
+			driver = suffix
+			break
+		}
+	}
+	if driver == "" {
+		return false
+	}
+	for _, pkgbase := range omarchy {
+		if _, ok := installed[pkgbase+"-"+driver]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func dkmsVersionKernelState(versionDir string, omarchy map[string]string, all map[string]struct{}) (active, recognized bool, err error) {
+	entries, err := os.ReadDir(versionDir)
+	if err != nil {
+		return false, false, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, ok := all[e.Name()]; !ok {
+			continue
+		}
+		recognized = true
+		if _, ok := omarchy[e.Name()]; ok {
+			return true, true, nil
+		}
+	}
+	return false, recognized, nil
+}
+
 func detectDKMS(c *Config) ([]string, []string, error) {
+	omarchyReleases, allReleases, kernelsKnown := linuxOmarchyReleases(c)
+	filterKernels := kernelsKnown && len(omarchyReleases) > 0
 	seen := make(map[string]struct{})
 
 	if _, err := c.LookPath("dkms"); err == nil {
@@ -392,11 +485,25 @@ func detectDKMS(c *Config) ([]string, []string, error) {
 			if !strings.Contains(line, "installed") && !strings.Contains(line, "built") {
 				continue
 			}
-			mod, _, _ := strings.Cut(line, ",")
-			mod = strings.TrimSpace(mod)
-			if mod != "" {
-				seen[mod] = struct{}{}
+			parts := strings.SplitN(line, ",", 3)
+			mod := strings.TrimSpace(parts[0])
+			if mod == "" {
+				continue
 			}
+			if filterKernels {
+				var kernel string
+				if len(parts) >= 2 {
+					kernel = strings.TrimSpace(parts[1])
+				}
+				if len(parts) < 3 || kernel == "" {
+					seen[mod] = struct{}{}
+					continue
+				}
+				if _, ok := omarchyReleases[kernel]; !ok {
+					continue
+				}
+			}
+			seen[mod] = struct{}{}
 		}
 	}
 
@@ -417,8 +524,39 @@ func detectDKMS(c *Config) ([]string, []string, error) {
 			return nil, nil, fmt.Errorf("could not inspect %s: %w", modDir, err)
 		}
 		for _, sub := range subEntries {
-			if sub.IsDir() && !strings.HasPrefix(sub.Name(), "kernel-") && sub.Name() != "original_module" {
-				seen[e.Name()+"/"+sub.Name()] = struct{}{}
+			if !sub.IsDir() || strings.HasPrefix(sub.Name(), "kernel-") || sub.Name() == "original_module" {
+				continue
+			}
+			item := e.Name() + "/" + sub.Name()
+			if filterKernels {
+				versionDir := filepath.Join(modDir, sub.Name())
+				active, recognized, err := dkmsVersionKernelState(versionDir, omarchyReleases, allReleases)
+				if err != nil {
+					return nil, nil, fmt.Errorf("could not inspect %s: %w", versionDir, err)
+				}
+				if recognized && !active {
+					continue
+				}
+			}
+			seen[item] = struct{}{}
+		}
+	}
+
+	if filterKernels {
+		for release := range omarchyReleases {
+			updatesDir := filepath.Join(c.ModulesDir, release, "updates", "dkms")
+			updates, err := os.ReadDir(updatesDir)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, nil, fmt.Errorf("could not inspect %s: %w", updatesDir, err)
+			}
+			for _, f := range updates {
+				if f.IsDir() {
+					continue
+				}
+				seen[filepath.Join(release, "updates", "dkms", f.Name())] = struct{}{}
 			}
 		}
 	}
@@ -426,12 +564,22 @@ func detectDKMS(c *Config) ([]string, []string, error) {
 	var dkmsPkgs []string
 	if _, err := c.LookPath("pacman"); err == nil {
 		if out, _, err := c.RunCmd("pacman", "-Qq"); err == nil {
+			installed := make(map[string]struct{})
 			for line := range strings.SplitSeq(string(out), "\n") {
 				pkg := strings.TrimSpace(line)
-				if strings.HasSuffix(pkg, "-dkms") {
-					seen[pkg] = struct{}{}
-					dkmsPkgs = append(dkmsPkgs, pkg)
+				if pkg != "" {
+					installed[pkg] = struct{}{}
 				}
+			}
+			for pkg := range installed {
+				if !strings.HasSuffix(pkg, "-dkms") {
+					continue
+				}
+				if dkmsSignedReplacementInstalled(c, pkg, installed, omarchyReleases) {
+					continue
+				}
+				seen[pkg] = struct{}{}
+				dkmsPkgs = append(dkmsPkgs, pkg)
 			}
 		}
 	}
