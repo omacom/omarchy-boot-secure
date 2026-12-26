@@ -32,10 +32,12 @@ machine and invalidates existing PCR 7-bound TPM unlocks (such as BitLocker or
 check the authority events rather than comparing against a static PCR 7
 digest. `omarchy-boot-secure status` reads the kernel TPM event log to
 inspect all PCR 7 `EV_EFI_VARIABLE_AUTHORITY` measurements for `db`: it
-requires Omarchy's Root CA, fails if `Microsoft Option ROM UEFI CA 2023` or
-the local `sbctl` `db` key verified an image, quietly allows the other standard
-Microsoft UEFI CAs, and surfaces any other unexpected authority in its status
-detail. UEFI `dbx` updates remain managed by `fwupd`.
+requires Omarchy's Root CA, fails on `Microsoft Option ROM UEFI CA 2023`, the
+local `sbctl` `db` key, or any non-X.509/hash or unnamed certificate entry,
+quietly allows the other standard Microsoft UEFI CAs, and surfaces other named
+X.509 certificates (such as OEM Option ROM CAs on laptops and ARM hardware) in
+its `PASS` detail without false-failing working systems. UEFI `dbx` updates
+remain managed by `fwupd`.
 
 ## Releases
 

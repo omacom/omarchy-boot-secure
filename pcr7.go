@@ -307,25 +307,25 @@ func appendUnique(dst []string, val string) []string {
 	return append(dst, val)
 }
 
-func describePCR7Authority(cert []byte) (cn, label string) {
+func describePCR7Authority(cert []byte) (cn, label string, isX509 bool) {
 	sum := sha256.Sum256(cert)
 	parsed, err := x509.ParseCertificate(cert)
 	if err != nil {
-		return "", fmt.Sprintf("non-X.509/hash entry (sha256:%x)", sum[:6])
+		return "", fmt.Sprintf("non-X.509/hash entry (sha256:%x)", sum[:6]), false
 	}
 	cn = strings.TrimSpace(parsed.Subject.CommonName)
 	if cn == "" {
-		return "", fmt.Sprintf("cert (sha256:%x)", sum[:6])
+		return "", fmt.Sprintf("unnamed cert (sha256:%x)", sum[:6]), true
 	}
-	return cn, cn
+	return cn, cn, true
 }
 
 func localSBCTLDBCert(c *Config) []byte {
-	keysDir, _, err := resolveSBCTLPaths(c)
+	_, _, dbPubkey, err := resolveSBCTLConfig(c)
 	if err != nil {
 		return nil
 	}
-	pemBytes, err := readSystemFile(filepath.Join(keysDir, "db", "db.pem"))
+	pemBytes, err := readSystemFile(dbPubkey)
 	if err != nil {
 		return nil
 	}
@@ -360,7 +360,7 @@ func evaluatePCR7Authorities(certs [][]byte, caDER, localSBCTLDBDER []byte) (boo
 	if !hasOmarchy {
 		labels := make([]string, 0, len(other))
 		for _, cert := range other {
-			_, label := describePCR7Authority(cert)
+			_, label, _ := describePCR7Authority(cert)
 			labels = appendUnique(labels, label)
 		}
 		return false, fmt.Sprintf("%d PCR 7 db authority event(s), none matched Omarchy CA (%s)", len(certs), strings.Join(labels, ", "))
@@ -369,7 +369,7 @@ func evaluatePCR7Authorities(certs [][]byte, caDER, localSBCTLDBDER []byte) (boo
 	var rejected []string
 	var extra []string
 	for _, cert := range other {
-		cn, label := describePCR7Authority(cert)
+		cn, label, isX509 := describePCR7Authority(cert)
 		switch {
 		case len(localSBCTLDBDER) > 0 && bytes.Equal(cert, localSBCTLDBDER):
 			msg := "local sbctl db key"
@@ -377,6 +377,10 @@ func evaluatePCR7Authorities(certs [][]byte, caDER, localSBCTLDBDER []byte) (boo
 				msg += " (" + cn + ")"
 			}
 			rejected = appendUnique(rejected, msg)
+		case !isX509:
+			rejected = appendUnique(rejected, label+" (binary verified by raw hash or non-X.509 db entry)")
+		case cn == "":
+			rejected = appendUnique(rejected, label+" (certificate missing Subject Common Name)")
 		case cn == sbctlDefaultDBCN:
 			rejected = appendUnique(rejected, "local sbctl db key ("+sbctlDefaultDBCN+")")
 		case cn == msOptionROMUEFICA2023CN:
@@ -384,6 +388,10 @@ func evaluatePCR7Authorities(certs [][]byte, caDER, localSBCTLDBDER []byte) (boo
 		case isAllowedMicrosoftPCR7CA(cn):
 			// Standard Microsoft UEFI CAs (GPU Option ROMs, Windows) are normal.
 		default:
+			// Named third-party X.509 CAs (such as OEM Option ROM CAs shipped in
+			// laptop or ARM firmware dbDefault) are surfaced in PASS detail rather
+			// than failed so working hardware is never false-failed while keeping
+			// unexpected authorities visible for diagnosis.
 			extra = appendUnique(extra, label)
 		}
 	}

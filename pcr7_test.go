@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -603,6 +604,34 @@ func TestStatusPCR7Authority(t *testing.T) {
 		}
 	})
 
+	t.Run("local_sbctl_conf_db_pubkey_fails", func(t *testing.T) {
+		h := makePassingStatus(t)
+		localDB := makeTestCert(t, "Workstation Local DB")
+		customPubkey := filepath.Join(h.root, "separate-keys", "custom-db.pem")
+		writeFile(t, customPubkey, localDB.pem, 0o600)
+		customFiles := filepath.Join(h.root, "custom-sbctl", "files.json")
+		h.cfg.SBCTLKeysDir = ""
+		h.cfg.SBCTLFilesJSON = ""
+		writeFile(t, h.cfg.SBCTLConf, []byte("keys:\n  db:\n    pubkey: "+customPubkey+"\n"), 0o644)
+		confJSON, err := json.Marshal(sbctlRuntimeConfig{
+			Keydir:  filepath.Join(h.root, "unused-keydir"),
+			FilesDB: customFiles,
+			Keys:    &sbctlKeysConfig{DB: &sbctlKeyConfig{Pubkey: customPubkey}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.sbctlConfJSON = string(confJSON)
+		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, localDB.der), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc == 0 {
+			t.Fatalf("expected status failure when sbctl.conf keys.db.pubkey is in PCR 7:\n%s", h.stdout.String())
+		}
+		out := h.stdout.String()
+		if !strings.Contains(out, "FAIL  PCR 7 authority") || !strings.Contains(out, "local sbctl db key (Workstation Local DB)") {
+			t.Fatalf("expected local sbctl db key FAIL detail, got:\n%s", out)
+		}
+	})
+
 	t.Run("sbctl_default_cn_fails_without_db_pem", func(t *testing.T) {
 		h := makePassingStatus(t)
 		sbctlDB := makeTestCert(t, "Database Key")
@@ -629,18 +658,19 @@ func TestStatusPCR7Authority(t *testing.T) {
 		}
 	})
 
-	t.Run("non_x509_and_empty_cn_pass_and_surface_detail", func(t *testing.T) {
+	t.Run("non_x509_and_empty_cn_fail", func(t *testing.T) {
 		h := makePassingStatus(t)
 		rawHash := bytes.Repeat([]byte{0xab}, sha256.Size)
 		unnamed := makeTestCert(t, "")
 		writeFile(t, logPath(h), buildDBAuthorityEventLog(t, h.ca.der, rawHash, unnamed.der), 0o644)
-		if rc := run([]string{"status"}, h.cfg); rc != 0 {
-			t.Fatalf("expected status 0 for non-X.509/unnamed entries alongside Omarchy CA:\n%s", h.stdout.String())
+		if rc := run([]string{"status"}, h.cfg); rc == 0 {
+			t.Fatalf("expected status failure for non-X.509/unnamed entries alongside Omarchy CA:\n%s", h.stdout.String())
 		}
 		out := h.stdout.String()
-		if !strings.Contains(out, "PASS  PCR 7 authority        Omarchy CA verified by firmware (also saw: non-X.509/hash entry (sha256:") ||
-			!strings.Contains(out, ", cert (sha256:") {
-			t.Fatalf("expected non-X.509 and unnamed cert detail, got:\n%s", out)
+		if !strings.Contains(out, "FAIL  PCR 7 authority") ||
+			!strings.Contains(out, "non-X.509/hash entry (sha256:") ||
+			!strings.Contains(out, "unnamed cert (sha256:") {
+			t.Fatalf("expected non-X.509 and unnamed cert FAIL detail, got:\n%s", out)
 		}
 	})
 

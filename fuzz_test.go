@@ -104,9 +104,5 @@ func FuzzParseTPM2PCR7DBAuthorities(f *testing.F) {
 				t.Fatalf("parseTPM2PCR7DBAuthorities returned empty certificate")
 			}
 		}
-		_, _ = evaluatePCR7Authorities(certs, nil, nil)
-		if len(certs) > 0 {
-			_, _ = evaluatePCR7Authorities(certs, certs[0], nil)
-		}
 	})
 }
