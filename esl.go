@@ -157,13 +157,14 @@ func parseESLCerts(raw []byte) ([][]byte, error) {
 	return certs, nil
 }
 
-// caInDB checks whether caDER is enrolled as an X.509 certificate in firmware db.
-func caInDB(c *Config, caDER []byte) (bool, error) {
-	if len(caDER) == 0 {
-		return false, errors.New("empty CA DER certificate")
+// certInSignatureDB checks whether der is enrolled as an X.509 certificate in
+// the named firmware signature database variable.
+func certInSignatureDB(c *Config, name, guid string, der []byte) (bool, error) {
+	if len(der) == 0 {
+		return false, errors.New("empty DER certificate")
 	}
-	dbPath := filepath.Join(c.EFIVarsDir, "db-"+efiSecDBGUID)
-	raw, err := readSystemFile(dbPath)
+	path := filepath.Join(c.EFIVarsDir, name+"-"+guid)
+	raw, err := readSystemFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -175,9 +176,17 @@ func caInDB(c *Config, caDER []byte) (bool, error) {
 		return false, err
 	}
 	for _, cert := range certs {
-		if bytes.Equal(cert, caDER) {
+		if bytes.Equal(cert, der) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// caInDB checks whether caDER is enrolled as an X.509 certificate in firmware db.
+func caInDB(c *Config, caDER []byte) (bool, error) {
+	if len(caDER) == 0 {
+		return false, errors.New("empty CA DER certificate")
+	}
+	return certInSignatureDB(c, "db", efiSecDBGUID, caDER)
 }

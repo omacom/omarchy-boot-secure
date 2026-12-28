@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -150,6 +151,13 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		if pkErr != nil || kekErr != nil {
 			return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
 		}
+		enrolled, err := sbctlKEKEnrolled(c, keysDir)
+		if err != nil {
+			return err
+		}
+		if !enrolled {
+			return errors.New("local sbctl keys are not enrolled in firmware. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+		}
 	}
 
 	if err := backupEFIVars(c); err != nil {
@@ -243,6 +251,28 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		c.outln("Keys are enrolled. This firmware leaves Setup Mode at the next boot.")
 	}
 	return nil
+}
+
+// sbctlKEKEnrolled reports whether the local sbctl KEK certificate is in the
+// firmware KEK database. A db append is signed by that local KEK, so writing
+// when it is absent only reaches firmware as an EACCES that sbctl reports as a
+// root-permission failure. Local key files can exist without ever being
+// enrolled, notably when the firmware is in Vendor Mode with OEM keys.
+func sbctlKEKEnrolled(c *Config, keysDir string) (bool, error) {
+	certPath := filepath.Join(keysDir, "KEK", "KEK.pem")
+	raw, err := readSystemFile(certPath)
+	if err != nil {
+		return false, fmt.Errorf("read local sbctl KEK certificate %s: %w", certPath, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return false, fmt.Errorf("local sbctl KEK certificate %s is not a PEM CERTIFICATE", certPath)
+	}
+	enrolled, err := certInSignatureDB(c, "KEK", efiGlobalGUID, block.Bytes)
+	if err != nil {
+		return false, fmt.Errorf("inspect firmware KEK: %w", err)
+	}
+	return enrolled, nil
 }
 
 // ensureSBCTLKeys creates the local sbctl hierarchy when any key is missing.

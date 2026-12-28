@@ -898,8 +898,15 @@ func TestEnableUserModeAppendPreservesOwnerKeys(t *testing.T) {
 	h := newTestHarness(t)
 	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
 	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
-	writeFile(t, filepath.Join(h.mockSBCTLKeysDir(), "PK", "PK.key"), []byte("owner-pk"), 0o600)
-	writeFile(t, filepath.Join(h.mockSBCTLKeysDir(), "KEK", "KEK.key"), []byte("owner-kek"), 0o600)
+	ownerPK := makeTestCert(t, "Owner Platform Key")
+	ownerKEK := makeTestCert(t, "Owner Key Exchange Key")
+	keysDir := h.mockSBCTLKeysDir()
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.key"), []byte("owner-pk"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.pem"), ownerPK.pem, 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.key"), []byte("owner-kek"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.pem"), ownerKEK.pem, 0o600)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(ownerPK.der), 0o644)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "KEK-"+efiGlobalGUID), buildX509ESLVar(ownerKEK.der), 0o644)
 
 	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
 		t.Fatalf("User Mode append failed: %s", h.stderr.String())
@@ -918,6 +925,44 @@ func TestEnableUserModeAppendPreservesOwnerKeys(t *testing.T) {
 	}
 	if pk, _ := os.ReadFile(filepath.Join(h.mockSBCTLKeysDir(), "PK", "PK.key")); string(pk) != "owner-pk" {
 		t.Fatalf("owner PK key modified")
+	}
+}
+
+func TestEnableUserModeRefusesUnenrolledSbctlKeys(t *testing.T) {
+	h := newTestHarness(t)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 0)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "VendorKeys", 1)
+	ownerPK := makeTestCert(t, "Owner Platform Key")
+	ownerKEK := makeTestCert(t, "Owner Key Exchange Key")
+	vendorPK := makeTestCert(t, "GIGABYTE")
+	vendorKEK := makeTestCert(t, "Microsoft Corporation KEK CA 2011")
+	keysDir := h.mockSBCTLKeysDir()
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.key"), []byte("owner-pk"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.pem"), ownerPK.pem, 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.key"), []byte("owner-kek"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.pem"), ownerKEK.pem, 0o600)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(vendorPK.der), 0o644)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "KEK-"+efiGlobalGUID), buildX509ESLVar(vendorKEK.der), 0o644)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected refusal when local sbctl KEK is not enrolled")
+	}
+	if got := h.stderr.String(); !strings.Contains(got, "local sbctl keys are not enrolled in firmware") || !strings.Contains(got, "Setup Mode") {
+		t.Fatalf("expected actionable enrollment guidance, got %q", got)
+	}
+	for _, cmd := range h.cmdLog {
+		if strings.HasPrefix(cmd, "sbctl enroll-keys") ||
+			strings.HasPrefix(cmd, "omarchy-boot-sync secure-stage") ||
+			strings.HasPrefix(cmd, "omarchy-boot-sync secure-enable") {
+			t.Fatalf("must not touch firmware or boot entries after refusal: %v", h.cmdLog)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, "efivars-backup")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused User Mode must not create efivars-backup, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(keysDir, "custom", "db", "omarchy-secure-boot-ca.der")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused User Mode must not stage custom CA, err=%v", err)
 	}
 }
 
