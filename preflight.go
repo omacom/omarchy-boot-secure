@@ -630,7 +630,11 @@ func checkPreflight(c *Config) ([]byte, error) {
 				} else if _, kekErr := os.Stat(filepath.Join(keysDir, "KEK", "KEK.key")); kekErr != nil {
 					problems = append(problems, sbctlNotSetupModeMsg+".")
 				} else if enrolled, err := sbctlKEKEnrolled(c, keysDir); err != nil {
-					problems = append(problems, fmt.Sprintf("verify local sbctl key enrollment: %v.", err))
+					if errors.Is(err, os.ErrPermission) {
+						problems = append(problems, fmt.Sprintf("cannot read local sbctl keys to verify firmware enrollment; run as root (%v)", err))
+					} else {
+						problems = append(problems, fmt.Sprintf("verify local sbctl key enrollment: %v.", err))
+					}
 				} else if !enrolled {
 					problems = append(problems, sbctlUnenrolledKeysMsg+".")
 				}
