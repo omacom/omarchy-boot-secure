@@ -1026,6 +1026,32 @@ func TestEnableUserModeRefusesUnenrolledSbctlKeys(t *testing.T) {
 	}
 }
 
+func TestPreflightUserModeUnenrolledSbctlKeys(t *testing.T) {
+	h := newTestHarness(t)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 0)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "VendorKeys", 1)
+	ownerPK := makeTestCert(t, "Owner Platform Key")
+	ownerKEK := makeTestCert(t, "Owner Key Exchange Key")
+	vendorPK := makeTestCert(t, "GIGABYTE")
+	vendorKEK := makeTestCert(t, "Microsoft Corporation KEK CA 2011")
+	keysDir := h.mockSBCTLKeysDir()
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.key"), []byte("owner-pk"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.pem"), ownerPK.pem, 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.key"), []byte("owner-kek"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.pem"), ownerKEK.pem, 0o600)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(vendorPK.der), 0o644)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "KEK-"+efiGlobalGUID), buildX509ESLVar(vendorKEK.der), 0o644)
+
+	if rc := run([]string{"--check"}, h.cfg); rc != 1 {
+		t.Fatalf("expected --check to reject unenrolled local sbctl keys, got rc=%d: %s", rc, h.stderr.String())
+	}
+	got := h.stderr.String()
+	if !strings.Contains(got, "local sbctl keys are not enrolled in firmware") || !strings.Contains(got, "Setup Mode") {
+		t.Fatalf("expected actionable enrollment guidance, got %q", got)
+	}
+}
+
 func TestEnableUserModeNonSbctlRefusalLeavesLoaderUntouched(t *testing.T) {
 	h := newTestHarness(t)
 	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)

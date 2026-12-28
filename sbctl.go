@@ -149,14 +149,14 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		_, pkErr := os.Stat(filepath.Join(keysDir, "PK", "PK.key"))
 		_, kekErr := os.Stat(filepath.Join(keysDir, "KEK", "KEK.key"))
 		if pkErr != nil || kekErr != nil {
-			return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+			return errors.New(sbctlNotSetupModeMsg)
 		}
 		enrolled, err := sbctlKEKEnrolled(c, keysDir)
 		if err != nil {
 			return err
 		}
 		if !enrolled {
-			return errors.New("local sbctl keys are not enrolled in firmware. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+			return errors.New(sbctlUnenrolledKeysMsg)
 		}
 	}
 
@@ -252,6 +252,15 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 	}
 	return nil
 }
+
+const (
+	// sbctlSetupModeGuidance is the recovery when a User Mode db append cannot
+	// be authorized by the firmware's current keys.
+	sbctlSetupModeGuidance = "Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable"
+
+	sbctlNotSetupModeMsg   = "firmware is not in Secure Boot Setup Mode. " + sbctlSetupModeGuidance
+	sbctlUnenrolledKeysMsg = "local sbctl keys are not enrolled in firmware. " + sbctlSetupModeGuidance
+)
 
 // sbctlKEKEnrolled reports whether the local sbctl KEK certificate is authorized
 // to append to firmware db. The local KEK signs the append, and EDK2 accepts a
