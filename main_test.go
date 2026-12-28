@@ -928,6 +928,66 @@ func TestEnableUserModeAppendPreservesOwnerKeys(t *testing.T) {
 	}
 }
 
+func TestEnableUserModeAllowsKEKEnrolledAsPK(t *testing.T) {
+	h := newTestHarness(t)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	ownerPK := makeTestCert(t, "Owner Platform Key")
+	ownerKEK := makeTestCert(t, "Owner Key Exchange Key")
+	vendorKEK := makeTestCert(t, "Microsoft Corporation KEK CA 2011")
+	keysDir := h.mockSBCTLKeysDir()
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.key"), []byte("owner-pk"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.key"), []byte("owner-kek"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.pem"), ownerKEK.pem, 0o600)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(ownerKEK.der), 0o644)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "KEK-"+efiGlobalGUID), buildX509ESLVar(ownerPK.der, vendorKEK.der), 0o644)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("User Mode append authorized by PK failed: %s", h.stderr.String())
+	}
+	wantAppend := "sbctl enroll-keys --custom --append --partial db --ignore-immutable"
+	if !slices.Contains(h.cmdLog, wantAppend) {
+		t.Fatalf("expected %q in log %v", wantAppend, h.cmdLog)
+	}
+}
+
+func TestEnableUserModeUsesConfiguredKEKPubkey(t *testing.T) {
+	h := newTestHarness(t)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	ownerPK := makeTestCert(t, "Owner Platform Key")
+	ownerKEK := makeTestCert(t, "Owner Key Exchange Key")
+	staleKEK := makeTestCert(t, "Stale Key Exchange Key")
+	keysDir := h.mockSBCTLKeysDir()
+	writeFile(t, filepath.Join(keysDir, "PK", "PK.key"), []byte("owner-pk"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.key"), []byte("owner-kek"), 0o600)
+	writeFile(t, filepath.Join(keysDir, "KEK", "KEK.pem"), staleKEK.pem, 0o600)
+	configuredKEK := filepath.Join(h.root, "configured-kek.pem")
+	writeFile(t, configuredKEK, ownerKEK.pem, 0o600)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "PK-"+efiGlobalGUID), buildX509ESLVar(ownerPK.der), 0o644)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "KEK-"+efiGlobalGUID), buildX509ESLVar(ownerKEK.der), 0o644)
+	conf, err := json.Marshal(sbctlRuntimeConfig{
+		Keydir:  keysDir,
+		FilesDB: h.cfg.SBCTLFilesJSON,
+		Keys: map[string]sbctlKeyConfig{
+			"kek": {Privkey: filepath.Join(keysDir, "KEK", "KEK.key"), Pubkey: configuredKEK, Type: "file"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, h.cfg.SBCTLConf, []byte("keys:\n  kek:\n    pubkey: "+configuredKEK+"\n"), 0o644)
+	h.sbctlConfJSON = string(conf)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("User Mode append with configured KEK pubkey failed: %s", h.stderr.String())
+	}
+	wantAppend := "sbctl enroll-keys --custom --append --partial db --ignore-immutable"
+	if !slices.Contains(h.cmdLog, wantAppend) {
+		t.Fatalf("expected %q in log %v", wantAppend, h.cmdLog)
+	}
+}
+
 func TestEnableUserModeRefusesUnenrolledSbctlKeys(t *testing.T) {
 	h := newTestHarness(t)
 	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 0)
