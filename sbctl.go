@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -148,7 +149,14 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		_, pkErr := os.Stat(filepath.Join(keysDir, "PK", "PK.key"))
 		_, kekErr := os.Stat(filepath.Join(keysDir, "KEK", "KEK.key"))
 		if pkErr != nil || kekErr != nil {
-			return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+			return errors.New(sbctlNotSetupModeMsg)
+		}
+		enrolled, err := sbctlKEKEnrolled(c, keysDir)
+		if err != nil {
+			return err
+		}
+		if !enrolled {
+			return errors.New(sbctlUnenrolledKeysMsg)
 		}
 	}
 
@@ -243,6 +251,47 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		c.outln("Keys are enrolled. This firmware leaves Setup Mode at the next boot.")
 	}
 	return nil
+}
+
+const (
+	// sbctlSetupModeGuidance is the recovery when a User Mode db append cannot
+	// be authorized by the firmware's current keys.
+	sbctlSetupModeGuidance = "Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable"
+
+	sbctlNotSetupModeMsg   = "firmware is not in Secure Boot Setup Mode. " + sbctlSetupModeGuidance
+	sbctlUnenrolledKeysMsg = "local sbctl keys are not enrolled in firmware. " + sbctlSetupModeGuidance
+)
+
+// sbctlKEKEnrolled reports whether the local sbctl KEK certificate is authorized
+// to append to firmware db. The local KEK signs the append, and EDK2 accepts a
+// db update signed by an enrolled PK or KEK certificate. Local key files can
+// exist without ever being enrolled, notably when the firmware is in Vendor
+// Mode with OEM keys.
+func sbctlKEKEnrolled(c *Config, keysDir string) (bool, error) {
+	certPath, err := resolveSBCTLKEKCertPath(c, keysDir)
+	if err != nil {
+		return false, err
+	}
+	raw, err := readSystemFile(certPath)
+	if err != nil {
+		return false, fmt.Errorf("read local sbctl KEK certificate %s: %w", certPath, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return false, fmt.Errorf("local sbctl KEK certificate %s is not a PEM CERTIFICATE", certPath)
+	}
+	enrolledKEK, err := certInSignatureDB(c, "KEK", efiGlobalGUID, block.Bytes)
+	if err != nil {
+		return false, fmt.Errorf("inspect firmware KEK: %w", err)
+	}
+	if enrolledKEK {
+		return true, nil
+	}
+	enrolledPK, err := certInSignatureDB(c, "PK", efiGlobalGUID, block.Bytes)
+	if err != nil {
+		return false, fmt.Errorf("inspect firmware PK: %w", err)
+	}
+	return enrolledPK, nil
 }
 
 // ensureSBCTLKeys creates the local sbctl hierarchy when any key is missing.
@@ -464,9 +513,50 @@ func pkEnrolled(c *Config) bool {
 	return err == nil && len(certs) > 0
 }
 
+type sbctlKeyConfig struct {
+	Privkey string `json:"privkey"`
+	Pubkey  string `json:"pubkey"`
+	Type    string `json:"type"`
+}
+
 type sbctlRuntimeConfig struct {
-	Keydir  string `json:"keydir"`
-	FilesDB string `json:"files_db"`
+	Keydir  string                    `json:"keydir"`
+	FilesDB string                    `json:"files_db"`
+	Keys    map[string]sbctlKeyConfig `json:"keys"`
+}
+
+func loadSBCTLConfig(c *Config) (*sbctlRuntimeConfig, error) {
+	if c.SBCTLConf == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(c.SBCTLConf); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect sbctl config %s: %w", c.SBCTLConf, err)
+	}
+	out, errOut, runErr := c.RunCmd("sbctl", "--disable-landlock", "--json", "--config", c.SBCTLConf, "setup", "--print-config")
+	if runErr != nil {
+		return nil, fmt.Errorf("read sbctl config %s: %s", c.SBCTLConf, formatCmdErr(errOut, runErr))
+	}
+	var sc sbctlRuntimeConfig
+	if err := json.Unmarshal(out, &sc); err != nil {
+		return nil, fmt.Errorf("parse sbctl config JSON: %w", err)
+	}
+	return &sc, nil
+}
+
+func resolveSBCTLKEKCertPath(c *Config, keysDir string) (string, error) {
+	sc, err := loadSBCTLConfig(c)
+	if err != nil {
+		return "", err
+	}
+	if sc != nil {
+		if kek, ok := sc.Keys["kek"]; ok && kek.Pubkey != "" {
+			return kek.Pubkey, nil
+		}
+	}
+	return filepath.Join(keysDir, "KEK", "KEK.pem"), nil
 }
 
 func resolveSBCTLPaths(c *Config) (keysDir, filesJSON string, err error) {
@@ -476,23 +566,17 @@ func resolveSBCTLPaths(c *Config) (keysDir, filesJSON string, err error) {
 		return keysDir, filesJSON, nil
 	}
 	if c.SBCTLConf != "" {
-		if _, statErr := os.Stat(c.SBCTLConf); statErr == nil {
-			out, errOut, runErr := c.RunCmd("sbctl", "--disable-landlock", "--json", "--config", c.SBCTLConf, "setup", "--print-config")
-			if runErr != nil {
-				return "", "", fmt.Errorf("read sbctl config %s: %s", c.SBCTLConf, formatCmdErr(errOut, runErr))
-			}
-			var sc sbctlRuntimeConfig
-			if err := json.Unmarshal(out, &sc); err != nil {
-				return "", "", fmt.Errorf("parse sbctl config JSON: %w", err)
-			}
+		sc, cfgErr := loadSBCTLConfig(c)
+		if cfgErr != nil {
+			return "", "", cfgErr
+		}
+		if sc != nil {
 			if keysDir == "" && sc.Keydir != "" {
 				keysDir = sc.Keydir
 			}
 			if filesJSON == "" && sc.FilesDB != "" {
 				filesJSON = sc.FilesDB
 			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return "", "", fmt.Errorf("inspect sbctl config %s: %w", c.SBCTLConf, statErr)
 		} else if c.SBCTLLegacyDir != "" {
 			if info, legacyErr := os.Stat(c.SBCTLLegacyDir); legacyErr == nil && info.IsDir() {
 				if keysDir == "" {

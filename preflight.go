@@ -605,6 +605,43 @@ func checkPreflight(c *Config) ([]byte, error) {
 		problems = append(problems, caErr.Error()+".")
 	}
 
+	// User Mode appends the Root CA to db with the local sbctl KEK. Report an
+	// append the firmware will refuse here, so --check and enable fail with the
+	// same Setup Mode guidance before any prompt or firmware change.
+	if caErr == nil {
+		mode, modeErr := firmwareKeyWriteMode(c)
+		if modeErr != nil {
+			if enrolled, dbErr := caInDB(c, caDER); dbErr != nil || !enrolled || !pkEnrolled(c) {
+				problems = append(problems, fmt.Sprintf("read firmware key state: %v.", modeErr))
+			}
+		} else if mode == keyWriteUser {
+			inDB, dbErr := caInDB(c, caDER)
+			switch {
+			case dbErr != nil:
+				problems = append(problems, fmt.Sprintf("inspect firmware db: %v.", dbErr))
+			case inDB:
+				// The Root CA is already in db; enable skips the User Mode append.
+			default:
+				keysDir, _, pathErr := resolveSBCTLPaths(c)
+				if pathErr != nil {
+					problems = append(problems, fmt.Sprintf("read local sbctl key locations: %v.", pathErr))
+				} else if _, pkErr := os.Stat(filepath.Join(keysDir, "PK", "PK.key")); pkErr != nil {
+					problems = append(problems, sbctlNotSetupModeMsg+".")
+				} else if _, kekErr := os.Stat(filepath.Join(keysDir, "KEK", "KEK.key")); kekErr != nil {
+					problems = append(problems, sbctlNotSetupModeMsg+".")
+				} else if enrolled, err := sbctlKEKEnrolled(c, keysDir); err != nil {
+					if errors.Is(err, os.ErrPermission) {
+						problems = append(problems, fmt.Sprintf("cannot read local sbctl keys to verify firmware enrollment; run as root (%v)", err))
+					} else {
+						problems = append(problems, fmt.Sprintf("verify local sbctl key enrollment: %v.", err))
+					}
+				} else if !enrolled {
+					problems = append(problems, sbctlUnenrolledKeysMsg+".")
+				}
+			}
+		}
+	}
+
 	vmlinuz := storedPreferredVmlinuz(c)
 	if vmlinuz == "" {
 		problems = append(problems, fmt.Sprintf("No stored boot image found in %s/current; run omarchy-boot-rebuild first.", c.StoreDir))
