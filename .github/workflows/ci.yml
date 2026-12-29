@@ -56,7 +56,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache: false
-      - uses: golangci/golangci-lint-action@v9.3.0
+      - uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
       - name: Unreachable functions (deadcode)
